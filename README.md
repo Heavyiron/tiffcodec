@@ -63,7 +63,22 @@ For fast margin detection, call `tc.find_bbox(buf, src.width, count)` once per b
 
 [render_sheet_streaming](python/streaming_canvas.py) places packed items onto a temporary band, compresses it with G4 or LZW and writes the strips in order. The item buffers remain resident. Reuse the same buffer for repeated placements. More workers can keep more bands in flight. Texture protection and dot cleanup also need neighboring rows, so the renderer includes overlap and writes just the core rows.
 
-[Run the complete example](benchmarks/streaming.py) with `python benchmarks/streaming.py --rows 128` after building the library. On Windows install `psutil` for the process memory measurement.
+[Run the complete example](https://github.com/Heavyiron/tiffcodec/blob/9331bb21e9b6b3a8a14f60f6a49c6468b1367ebe/benchmarks/streaming.py) to generate and verify the 10-gigapixel TIFF. The benchmark was added after the `v1.0.0` tag, so it is not in that release's automatic source archive.
+
+**Windows x64, no compiler required:**
+
+1. Extract the [source ZIP at the benchmark commit](https://github.com/Heavyiron/tiffcodec/archive/9331bb21e9b6b3a8a14f60f6a49c6468b1367ebe.zip). Its native source and Python bindings match the v1.0.0 tag.
+2. Download a DLL and `SHA256SUMS.txt` from the [v1.0.0 release](https://github.com/Heavyiron/tiffcodec/releases/tag/v1.0.0). Choose v2 if unsure; v3 requires full x86-64-v3 support. Verify the SHA-256 hash as described in the release notes, then place the DLL in the extracted ZIP's `python/` directory.
+3. From the extracted source directory, run these commands with 64-bit Python 3.11 or newer:
+
+```powershell
+python -m pip install psutil
+python benchmarks/streaming.py --rows 128
+```
+
+This benchmark uses the bindings in the checkout, not the installed PyPI package. On Linux, run `bash build-linux.sh` from the same source directory, then `python3 benchmarks/streaming.py --rows 128` (no `psutil` required).
+
+The final CSV column, `rows_verified`, should be `100000`. Timing and peak memory vary by machine and operating system.
 
 ## Working directly with packed 1-bit images
 
