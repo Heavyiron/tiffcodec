@@ -1,5 +1,7 @@
 # Performance on packed 1-bit images
 
+See also [streaming memory use and image operations](operations.md), including a 10-gigapixel sheet and comparisons with Pillow.
+
 **Scope.** These measurements describe four large 1-bit production TIFFs and two generated bilevel rasters. Long runs and repeated rows favor tiffcodec. Dense, irregular detail can erase that advantage. Do not extrapolate these timings to grayscale, RGB, arbitrary binary data or all bilevel TIFFs.
 
 ## Production TIFFs

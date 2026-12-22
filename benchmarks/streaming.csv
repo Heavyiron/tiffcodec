@@ -1,0 +1,4 @@
+rows_per_strip,strips,strip_bytes,file_bytes,render_seconds,peak_through_write_bytes,peak_through_verify_bytes,rows_verified
+1,100000,12500,4238174,3.946,42561536,42561536,100000
+128,782,1600000,73506,1.894,29163520,29163520,100000
+512,196,6400000,49082,1.104,43970560,43970560,100000
