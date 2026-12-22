@@ -22,9 +22,12 @@ each retained core identical to whole-canvas processing.
 import struct
 import os
 from concurrent.futures import ThreadPoolExecutor
-import tiffcodec as tc
-from tiff_container import _write_ifd, _COMPRESSION_TAG
-_COMPRESSION_TAG = {"g4": 4, "lzw": 5, "Deflate": 8}
+if __package__:
+    from . import tiffcodec as tc
+    from .tiff_container import _write_ifd, _COMPRESSION_TAG
+else:
+    import tiffcodec as tc
+    from tiff_container import _write_ifd, _COMPRESSION_TAG
 
 
 def _compress_strip(compression, chunk, width, h):

@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tiffcodec"
+version = "1.0.0"
+description = "Strip streaming, compression and packed pixel operations for large 1-bit TIFFs"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["tiff", "bilevel", "lzw", "deflate", "ccitt", "streaming"]
+classifiers = [
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: C",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: Multimedia :: Graphics :: Graphics Conversion",
+]
+
+[project.optional-dependencies]
+pillow = ["Pillow>=10"]
+
+[project.urls]
+Repository = "https://github.com/Heavyiron/tiffcodec"
+Issues = "https://github.com/Heavyiron/tiffcodec/issues"
+Benchmarks = "https://github.com/Heavyiron/tiffcodec/tree/main/benchmarks"
+
+[tool.setuptools]
+packages = ["tiffcodec"]
+package-dir = {tiffcodec = "python"}
+include-package-data = false
+
+[tool.setuptools.package-data]
+tiffcodec = ["tiffcodec_v2.dll", "tiffcodec_v3.dll"]

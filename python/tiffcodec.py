@@ -30,7 +30,7 @@ def _find_lib():
     here = os.path.dirname(os.path.abspath(__file__))
     candidates = []
     if sys.platform.startswith("win"):
-        if _has_avx2():
+        if os.environ.get("TIFFCODEC_CPU") != "v2" and _has_avx2():
             names = ["tiffcodec_v3.dll", "tiffcodec_v2.dll", "tiffcodec.dll"]
             build_dirs = ["build-win-v3", "build-win-v2", "build"]
         else:

@@ -32,7 +32,7 @@ def _tiffcodec():
     if libtiffcodec hasn't been built yet for your platform."""
     global _tc
     if _tc is None:
-        _tc = importlib.import_module("tiffcodec")
+        _tc = importlib.import_module(".tiffcodec", __package__) if __package__ else importlib.import_module("tiffcodec")
     return _tc
 
 TAG_IMAGE_WIDTH = 256

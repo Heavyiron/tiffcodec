@@ -4,6 +4,18 @@ A C library for large **1-bit TIFFs**, with Python bindings and helpers for read
 
 [Streaming](#process-a-sheet-without-allocating-the-full-raster) · [Image operations](#working-directly-with-packed-1-bit-images) · [Benchmarks](benchmarks/README.md) · [Build](#build) · [Windows DLLs](https://github.com/Heavyiron/tiffcodec/releases/tag/v1.0.0)
 
+## Install on Windows x64
+
+Use 64-bit Python 3.11 or newer on an x86-64-v2 or newer CPU. The wheel includes both native DLLs. No compiler or additional Python dependencies are required for packed image operations.
+
+~~~powershell
+python -m pip install tiffcodec
+~~~
+
+For Pillow previews use `python -m pip install "tiffcodec[pillow]"`. The loader selects v3 when Windows reports AVX2. Set `$env:TIFFCODEC_CPU = "v2"` before importing the package on machines without full x86-64-v3 support.
+
+For Linux or local development see [Build](#build). To run the examples against a source checkout after building, set `PYTHONPATH` to the repository's `python` directory and import `read_1bit_tiff` from `tiff_reader` and `write_tiff` from `tiff_container`.
+
 ## Process a sheet without allocating the full raster
 
 A **100,000 × 100,000** page needs 10 GB as Gray8 or 1.25 GB as packed bits. **You can skip both full-page allocations.** One packed row is just 12,500 bytes. Process each decoded row while its strip is in memory, or render and compress the output in strips.
@@ -20,11 +32,9 @@ A one-row strip minimizes the pixel buffer, but it produces 100,000 strip record
 
 ### Read one row at a time
 
-This example finds the first and last nonblank rows without decoding the entire page at once. Run it from the repository root on a trusted, stripped 1-bit TIFF. A row is a view into a reused buffer. Consume it before advancing to the next batch.
+This example finds the first and last nonblank rows without decoding the entire page at once. Run it on a trusted, stripped 1-bit TIFF. A row is a view into a reused buffer. Consume it before advancing to the next batch.
 
 ```python
-import sys
-sys.path.insert(0, "python")
 import tiffcodec as tc
 
 src = tc.CompressedTiffSource("page.tif")
@@ -70,10 +80,8 @@ For fast margin detection, call `tc.find_bbox(buf, src.width, count)` once per b
 This example uses the Python bindings and Pillow. It trims a page, rotates the artwork clockwise onto a blank sheet and produces a preview at one quarter of the rotated dimensions.
 
 ```python
-import sys
-sys.path.insert(0, "python")
 import tiffcodec as tc
-from tiff_reader import read_1bit_tiff
+from tiffcodec import read_1bit_tiff
 
 pixels, width, height = read_1bit_tiff("page.tif")
 bounds = tc.find_bbox(pixels, width, height)
@@ -124,15 +132,11 @@ bash tests/check-linux.sh
 
 ## Python example
 
-Run from the repository root. This creates a small TIFF with black and white stripes and reads it back.
+This creates a small TIFF with black and white stripes and reads it back.
 
 ```python
-import sys
-sys.path.insert(0, "python")
-
 import tiffcodec
-from tiff_container import write_tiff
-from tiff_reader import read_1bit_tiff
+from tiffcodec import read_1bit_tiff, write_tiff
 
 width, height = 1024, 512
 row = b"\xff\x00" * (width // 16)
