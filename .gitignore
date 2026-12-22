@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+*.dll
+*.dylib
+*.so
+*.o
+*.a
+*.exe
+*.obj
+*.pdb
+*.tif
+*.tiff
+*.TIF
+*.TIFF
+build*/
+.venv/
+.vscode/

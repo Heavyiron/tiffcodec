@@ -1,0 +1,9 @@
+sample,width,height,packed_bytes,codec,implementation,level,requested_rows_per_strip,runs,encode_ms,decode_ms,encoded_bytes,verify
+image-1,22677,37795,107148825,Deflate,tiffcodec,10,369,1,2801.488,9.957,823528,OK
+image-1,22677,37795,107148825,Deflate,libdeflate,10,369,1,5163.972,20.058,870979,OK
+image-2,31654,37795,149554815,Deflate,tiffcodec,10,264,1,4678.741,12.146,486235,OK
+image-2,31654,37795,149554815,Deflate,libdeflate,10,264,1,7211.584,23.896,682632,OK
+image-3,25512,45354,144633906,Deflate,tiffcodec,10,328,1,6612.300,20.584,2736094,OK
+image-3,25512,45354,144633906,Deflate,libdeflate,10,328,1,8137.901,35.475,2831599,OK
+image-4,32126,34961,140403376,Deflate,tiffcodec,10,261,1,32992.857,46.354,10545441,OK
+image-4,32126,34961,140403376,Deflate,libdeflate,10,261,1,22407.891,61.110,10548410,OK
