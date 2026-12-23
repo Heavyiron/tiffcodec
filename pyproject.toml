@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tiffcodec"
-version = "1.0.0"
+version = "1.0.1"
 description = "Strip streaming, compression and packed pixel operations for large 1-bit TIFFs"
 readme = "README.md"
 requires-python = ">=3.11"

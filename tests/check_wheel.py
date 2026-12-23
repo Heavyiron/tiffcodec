@@ -4,11 +4,46 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import tiffcodec as tc
 
 
 class InstalledWheel(unittest.TestCase):
+    def test_g4_fill_order_2(self):
+        # Reverse bits in each compressed byte, leaving the IFD untouched.
+        reverse = bytes(int(f"{n:08b}"[::-1], 2) for n in range(256))
+        box = (8, 3, 24, 14)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "lsb.tif"
+            for rows in (16, 5):
+                with self.subTest(rows=rows):
+                    # The repeated pattern silently decoded as other pixels in 1.0.0.
+                    raw = b"\x01" * 64 if rows == 16 else bytes(range(64))
+                    cropped = b"".join(raw[y*4+1:y*4+3] for y in range(3, 14))
+                    tc.write_tiff(str(path), raw, 32, 16, compression="g4",
+                                  rows_per_strip=rows, extratags=[(266, "H", 1, 2)])
+                    tags = {tag: vals for tag, _, _, vals in tc.list_tags(path)}
+                    self.assertEqual(len(tags[273]), (16 + rows - 1) // rows)
+                    data = bytearray(path.read_bytes())
+                    for off, size in zip(tags[273], tags[279]):
+                        data[off:off+size] = data[off:off+size].translate(reverse)
+                    path.write_bytes(data)
+                    if importlib.util.find_spec("PIL"):
+                        from PIL import Image
+                        with Image.open(path) as image:
+                            # Pillow represents white as 1, tiffcodec as 0.
+                            self.assertEqual(image.tobytes(), bytes(b ^ 255 for b in raw))
+                    with patch.object(tc.tiffcodec, "g4_decompress_strips",
+                                      side_effect=AssertionError("unexpected batch decode")):
+                        self.assertEqual(tc.read_1bit_tiff(path), (raw + b"\0", 32, 16))
+                        self.assertEqual(tc.read_1bit_tiff(path, box), (cropped + b"\0", 16, 11))
+                        ct = tc.read_compressed_tiff(path)
+                        self.assertEqual(tc.decode_compressed(ct), raw + b"\0")
+                        self.assertEqual(tc.decode_compressed_crop(ct, box), (cropped + b"\0", 16, 11))
+                    with self.assertRaisesRegex(ValueError, "FillOrder=2"):
+                        tc.CompressedTiffSource(str(path))
+
     def test_native(self):
         package = Path(tc.__file__).parent
         for variant in ("v2", "v3"):

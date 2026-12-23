@@ -9,7 +9,7 @@ Supports:
     Barco, etc. -- often writes huge separations as tiles rather than
     strips)
   - Little- and big-endian byte order
-  - FillOrder 1 (default) and 2, for uncompressed data
+  - FillOrder 1 (default) and 2 for uncompressed and G4 data
   - Bilevel images only (BitsPerSample==1, SamplesPerPixel==1)
 
 Unknown tags (XMP blocks, vendor-specific metadata, ICC profiles,
@@ -290,9 +290,8 @@ def read_1bit_tiff(path, crop_box=None):
 
 
 def _maybe_fill_order(chunk, compression, fill_order):
-    """FillOrder only applies to uncompressed data -- G4 and LZW define
-    their own bit order internally regardless of this tag."""
-    if compression == 1 and fill_order == 2:
+    """Normalize stored bytes to MSB first before interpreting pixels or G4 codes."""
+    if compression in (1, 4) and fill_order == 2:
         return bytes(chunk).translate(_BITREV)
     return chunk
 
@@ -302,7 +301,8 @@ def _decompress_block(strip_data, width, h, compression, row_bytes, fill_order):
         chunk = strip_data[:row_bytes * h]
         chunk = _maybe_fill_order(chunk, compression, fill_order)
     elif compression == 4:
-        chunk = _tiffcodec().g4_decompress(strip_data, width, h)
+        data = _maybe_fill_order(strip_data, compression, fill_order)
+        chunk = _tiffcodec().g4_decompress(data, width, h)
     elif compression == 5:
         chunk = _tiffcodec().lzw_decompress_one_strip(
             strip_data, 0, len(strip_data), width, h)
@@ -323,13 +323,18 @@ def _read_strip_tables(data, tags, height):
     return offsets, counts, rows
 
 
+def _can_batch_strips(compression, fill_order):
+    # Native G4 batch decoding consumes the stored bytes directly.
+    return compression in (5, 8, 32946) or (compression == 4 and fill_order != 2)
+
+
 def _read_stripped(data, tags, out, width, height, compression, fill_order, crop_box):
     strip_offsets, strip_byte_counts, rows_per_strip = _read_strip_tables(data, tags, height)
 
     tc = _tiffcodec()
     full_row_bytes = tc.row_bytes(width)
 
-    if crop_box is None and compression in (4, 5, 8, 32946) and len(strip_offsets) > 1:
+    if crop_box is None and len(strip_offsets) > 1 and _can_batch_strips(compression, fill_order):
         # Whole-image read, many strips: single call into C for the whole
         # image -- avoids thousands of Python/ctypes/GIL round trips when
         # RowsPerStrip is small (some scanner/RIP software writes files
@@ -549,7 +554,7 @@ def decode_compressed(ct):
     tc = _tiffcodec()
     out = bytearray(ct.row_bytes * ct.height + 1)
 
-    if ct.compression in (4, 5, 8, 32946) and len(ct.strip_offsets) > 1:
+    if len(ct.strip_offsets) > 1 and _can_batch_strips(ct.compression, ct.fill_order):
         try:
             if ct.compression == 4:
                 chunk = tc.g4_decompress_strips(ct.filedata, ct.strip_offsets,
