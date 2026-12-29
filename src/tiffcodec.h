@@ -22,7 +22,9 @@ TC_API int64_t tc_lzw_decompress_ex(const uint8_t *data, size_t len, uint8_t *ou
                                      int early_change);
 /* file_size: length of the valid region starting at filedata. Strip
  * offsets/counts are untrusted IFD content; the codec validates every
- * strip's [offset, offset+count) against this and never reads outside. */
+ * strip's [offset, offset+count) against this and never reads outside.
+ * Short LZW strips are zero-padded and return -1. failed_strip reports
+ * the first failing strip, or -1 on success. */
 TC_API int tc_lzw_decompress_strips(const uint8_t *filedata, size_t file_size,
                                      const uint32_t *strip_offsets, const uint32_t *strip_byte_counts,
                                      int n_strips, int rows_per_strip, int width, int height,
@@ -125,13 +127,10 @@ TC_API int tc_lzw_decompress_strips_ptr(const uint8_t *filedata, size_t file_siz
                                          int n_strips, int rows_per_strip, int width, int height,
                                          uint8_t *out, int early_change, int *failed_strip);
 
-/* Lean single-strip LZW decode: strips out the multi-strip bookkeeping
- * (5 mallocs/call) for row-by-row streaming callers that decode one strip
- * at a time in a tight loop. filedata/file_size bound the whole file;
- * strip_offset/count are file-absolute. early_change retry (post-1992 vs
- * pre-1992 variant) is handled inside. Scratch may be NULL (a temporary retry buffer is then allocated only
- * when a retry is needed, and reused across calls when provided). Returns 0
- * if any bytes decode (a short strip is zero-padded); -1 if none decode. */
+/* Decode one LZW strip, retrying the alternate code-width rule if short.
+ * scratch may be NULL or a separate buffer large enough for the strip.
+ * Returns 0 only if the expected byte count is reached. A short decode
+ * returns -1 and zero-pads the suffix. Use the preview API for partial rows. */
 TC_API int tc_lzw_decompress_one_strip(const uint8_t *filedata, size_t file_size,
                                         uint32_t strip_offset, uint32_t strip_byte_count,
                                         int width, int rows,

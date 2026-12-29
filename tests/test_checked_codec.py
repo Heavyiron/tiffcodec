@@ -96,6 +96,32 @@ class CheckedCodec(unittest.TestCase):
                 data = pixels[:length]
                 self.assertEqual((length, data), self.direct_decode(5, lzw(data), length + 1))
 
+    def test_lzw_uniform_width_and_clear_boundaries(self):
+        for codes in (254, 766, 1790, 3836):
+            boundary = codes * (codes + 1) // 2
+            for delta in (-1, 0, 1):
+                with self.subTest(codes=codes, delta=delta):
+                    count = boundary + delta
+                    pixels = b'\x93' * count
+                    self.assertEqual((count, pixels), self.direct_decode(5, lzw(pixels), count))
+
+    def test_lzw_full_dictionary_followed_by_clear(self):
+        # Code 4095 completes the table. The next CLEAR starts a new segment.
+        parts = [f'{256:09b}', f'{65:09b}']
+        width = 9
+        for code in range(258, 4096):
+            parts.append(f'{code:0{width}b}')
+            if width < 12 and code + 1 == (1 << width) - 1:
+                width += 1
+        parts.extend((f'{256:012b}', f'{66:09b}', f'{257:09b}'))
+        bits = ''.join(parts)
+        bits += '0' * (-len(bits) % 8)
+        encoded = int(bits, 2).to_bytes(len(bits) // 8, 'big')
+        expected = b'A' * (3839 * 3840 // 2) + b'B'
+        count, data = self.direct_decode(5, encoded, len(expected))
+        self.assertEqual(count, len(expected))
+        self.assertEqual(data, expected)
+
     def test_g4_single_strip(self):
         pixels = b'\x81\x18\xff\0'
         result, count = byte_ptr(), size()
@@ -198,7 +224,7 @@ class CheckedCodec(unittest.TestCase):
         encoded = int(bits, 2).to_bytes(len(bits) // 8, 'big')
         self.assertEqual((0, pixels), self.decode(5, encoded, len(pixels)))
         self.assertEqual((0, len(pixels), pixels), self.preview(5, encoded, len(pixels)))
-        self.assertEqual((0, pixels + b'\0'), self.decode(5, encoded, len(pixels) + 1))
+        self.assertEqual((-1, pixels + b'\0'), self.decode(5, encoded, len(pixels) + 1))
         self.assertEqual((0, pixels), self.decode(5, encoded[:-1], len(pixels)))
         self.assertEqual((0, len(pixels), pixels), self.preview(5, encoded[:-1], len(pixels)))
 
@@ -233,7 +259,8 @@ class CheckedCodec(unittest.TestCase):
                 encoded = encode(data)
                 with self.subTest(size=len(data), codec=compression):
                     self.assertEqual((0, data), self.decode(compression, encoded, len(data)))
-                    self.assertEqual((0, data + b'\0'), self.decode(compression, encoded, len(data) + 1))
+                    status = -1 if compression == 5 else 0
+                    self.assertEqual((status, data + b'\0'), self.decode(compression, encoded, len(data) + 1))
                     self.assertEqual((len(data), data), self.direct_decode(compression, encoded, len(data) + 1))
                     if len(data) > 1:
                         self.assertEqual((0, data[:-1]), self.decode(compression, encoded, len(data) - 1))
@@ -351,7 +378,7 @@ class CheckedCodec(unittest.TestCase):
         self.assertEqual(1, failed.value)
         self.assertEqual(b'\x81\x18\0\0', bytes(out))
 
-    def test_short_strips_succeed_in_batch(self):
+    def test_short_strip_status_in_batch(self):
         data = b'\x81\x18'
         for compression, encode in ((5, lzw), (8, zlib.compress)):
             encoded = encode(data)
@@ -359,9 +386,9 @@ class CheckedCodec(unittest.TestCase):
             counts = (c.c_uint32 * 2)(len(encoded), len(encoded))
             out = buf(b'\x99' * 6)
             failed = integer()
-            self.assertEqual(0, lib.tc_decompress_strips_checked(compression, buf(encoded), len(encoded),
+            self.assertEqual(-1 if compression == 5 else 0, lib.tc_decompress_strips_checked(compression, buf(encoded), len(encoded),
                 offsets, 2, counts, 2, 3, 8, 6, out, len(out), 1, c.byref(failed)))
-            self.assertEqual(-1, failed.value)
+            self.assertEqual(0 if compression == 5 else -1, failed.value)
             self.assertEqual((data + b'\0') * 2, bytes(out))
 
     def test_expansion_stride_offset_and_guard(self):

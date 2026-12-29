@@ -10,6 +10,15 @@ import tiffcodec as tc
 
 
 class InstalledWheel(unittest.TestCase):
+    def test_short_lzw_strip_is_an_error(self):
+        for pixels in (b"\x80\x01", bytes(65536)):
+            encoded = tc.lzw_compress(pixels)
+            rows = len(pixels) + 1
+            with self.assertRaises(RuntimeError):
+                tc.lzw_decompress_one_strip(encoded, 0, len(encoded), 8, rows)
+            with self.assertRaises(RuntimeError):
+                tc.lzw_decompress_strips(encoded, [0], [len(encoded)], rows, 8, rows)
+
     def test_g4_fill_order_2(self):
         # Reverse bits in each compressed byte, leaving the IFD untouched.
         reverse = bytes(int(f"{n:08b}"[::-1], 2) for n in range(256))

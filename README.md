@@ -2,7 +2,7 @@
 
 A C library for large **1-bit TIFFs**, with Python bindings and helpers for reading and writing packed images. It supports TIFF LZW, CCITT Group 4 (T.6) and zlib-wrapped Deflate. Rows stay packed at eight pixels per byte during compression, cropping, rotation and copying.
 
-[Streaming](#process-a-sheet-without-allocating-the-full-raster) · [Image operations](#working-directly-with-packed-1-bit-images) · [Benchmarks](benchmarks/README.md) · [Build](#build) · [Windows DLLs](https://github.com/Heavyiron/tiffcodec/releases/tag/v1.0.0)
+[Streaming](#process-a-sheet-without-allocating-the-full-raster) · [Image operations](#working-directly-with-packed-1-bit-images) · [Benchmarks](benchmarks/README.md) · [Build](#build) · [Windows DLLs](https://github.com/Heavyiron/tiffcodec/releases/tag/v1.0.2)
 
 ## Install on Windows x64
 
@@ -111,6 +111,23 @@ preview.save("preview.png")
 ```
 
 [Image benchmarks](benchmarks/operations.md) compare bounds, crop, rotation, expansion and masking against Pillow on two synthetic grids. Protected texturing and isolated-dot removal have separate timings and pixel checks.
+
+## LZW in 1.0.2
+
+The decoder chooses a dictionary layout for each strip. At an expansion ratio of 8:1 or higher it tracks repeated bytes so it can fill runs directly. For denser data it stores string positions and lengths together. The encoder has a separate path for uniform strips.
+
+**Short strips now report an error.** If LZW produces fewer bytes than the strip dimensions require, the native strip functions return `-1` and zero-fill the missing suffix. Batch decoding reports the first affected strip. The Python strip wrappers raise `RuntimeError`. Previously, any nonempty prefix counted as success. For partial recovery use `tc_decompress_strip_preview_checked`, which reports complete rows. The length check does not require an end marker once the requested bytes are available.
+
+On 33 production 1-bit TIFFs, the v3 DLL decoded 16 faster and 17 slower than the v1.0.0 DLL also used in 1.0.1. The sum of median times rose from 2.385 s to 2.481 s (+4.0%). All packed output bytes matched. [Per-file timings](benchmarks/lzw-1.0.2.csv) cover native single-thread decoding of the original strips in memory on a Xeon E5-2673 v3. Each DLL ran once to warm up and five times for measurement, alternating order and reusing the output buffer. The original files are not distributed.
+
+A separate run on the four 1-bit images from the production benchmark used the same CPU, DLLs and thread count. Each pair shows **1.0.0 / 1.0.2** in milliseconds (median of five, lower is better). Encoding used strips of up to 4 MiB. Both versions emitted byte-identical streams on these images.
+
+| Image | Decode original strips | Encode | Decode re-encoded strips |
+| --- | ---: | ---: | ---: |
+| 1 | 16.37 / 14.79 | 60.71 / 51.97 | 12.81 / 10.62 |
+| 2 | 20.06 / 18.27 | 88.83 / 68.43 | 16.01 / 12.87 |
+| 3 | 30.81 / 31.70 | 158.19 / 149.01 | 27.05 / 27.58 |
+| 4 | 97.90 / 105.14 | 868.26 / 825.62 | 97.27 / 103.82 |
 
 ## Codec performance
 
