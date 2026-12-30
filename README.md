@@ -18,7 +18,16 @@ For Linux or local development see [Build](#build). To run the examples against 
 
 ## How much work can a TIFF reader skip?
 
-On a 75,307 × 75,307 blank sheet, the LZW reader decoded two strips and reused the previous buffer for 168 more. It delivered **99.3% of the rows** without decoding them again. On a detailed 44,409 × 64,252 raster, it reused **0%**. The first case took 1.2 ms in memory. The second took 90.1 ms despite having about half as many pixels.
+In a single-thread Core i3-13100 run on two blank 1-bit sheets, **Pillow's peak working set was about 168× and 221× as large** as tiffcodec's during LZW decoding.
+
+| Sheet | tiffcodec peak | Pillow peak | Pillow / tiffcodec |
+| --- | ---: | ---: | ---: |
+| 75,307 × 75,307 | 32.5 MiB | 5,445.2 MiB | 167.5× |
+| 100,535 × 75,307 | 32.9 MiB | 7,257.7 MiB | 220.6× |
+
+Each peak includes Python, libraries and compressed input in a fresh decoder process. Pillow materializes the full raster. The reuse path does not. Timing ratios on repeating content compare different amounts of work.
+
+On the first sheet, the LZW reader decoded two strips and reused the previous buffer for 168 more. It delivered **99.3% of the rows** without decoding them again. On a detailed 44,409 × 64,252 raster, it reused **0%**. The first case took 1.2 ms in memory. The second took 90.1 ms despite having about half as many pixels.
 
 On 37 packed **1-bit TIFFs** (Core i3-13100, one thread), the median per-file Deflate speedup over libdeflate was **2.85× for encoding and 1.59× for decoding** at level 9. Median payload reduction was **2.26%**. Among the 15 files reporting 0.0% decode reuse the corresponding results were 1.94×, 1.33× and 1.79%.
 
