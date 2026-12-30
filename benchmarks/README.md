@@ -1,5 +1,7 @@
 # Performance on packed 1-bit images
 
+[Core i3-13100 experiment on 37 files](i3-13100.md) · [Measurements and decoder peak memory](i3-13100.csv)
+
 See also [streaming memory use and image operations](operations.md), including a 10-gigapixel sheet and comparisons with Pillow.
 
 **Scope.** These measurements describe four large 1-bit production TIFFs and two generated bilevel rasters. Long runs and repeated rows favor tiffcodec. Dense, irregular detail can erase that advantage. Do not extrapolate these timings to grayscale, RGB, arbitrary binary data or all bilevel TIFFs.
