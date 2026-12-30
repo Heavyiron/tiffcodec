@@ -1,5 +1,6 @@
 /* TIFF LZW, MSB first. Choose a decoder per strip by its expansion ratio. */
 #include "lzw.h"
+#include "strip_repeat.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
@@ -25,6 +26,7 @@
 #define LZ_NOINLINE  static __attribute__((noinline))
 #define LZ_LIKELY(x)   __builtin_expect(!!(x), 1)
 #define LZ_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#define LZ_BSWAP32(x)  __builtin_bswap32(x)
 #define LZ_BSWAP64(x)  __builtin_bswap64(x)
 LZ_INLINE unsigned lz_ctz32(uint32_t x) { return (unsigned)__builtin_ctz(x); }
 #else
@@ -32,6 +34,7 @@ LZ_INLINE unsigned lz_ctz32(uint32_t x) { return (unsigned)__builtin_ctz(x); }
 #define LZ_NOINLINE  static __declspec(noinline)
 #define LZ_LIKELY(x)   (x)
 #define LZ_UNLIKELY(x) (x)
+#define LZ_BSWAP32(x)  _byteswap_ulong(x)
 #define LZ_BSWAP64(x)  _byteswap_uint64(x)
 LZ_INLINE unsigned lz_ctz32(uint32_t x) { unsigned long i; _BitScanForward(&i, x); return (unsigned)i; }
 #endif
@@ -77,7 +80,11 @@ LZ_INLINE uint32_t v_diff(vec_t a, vec_t b) {
 #define CODE_FULL  4094u                    /* encoder restarts the table here */
 #define ENTRIES    (4096u - CODE_FIRST)     /* codes that can name a dictionary string */
 
-/* Sparse dictionary entries pack position << 9 | mixed << 8 | first byte. */
+/* Standard sparse entries hold output offsets. For very long runs, pack
+ * position << 9 | mixed << 8 | first byte to enable direct SIMD fills. */
+#ifndef LZW_FILL_RATIO
+#define LZW_FILL_RATIO 128
+#endif
 
 #define TAG_MIXED 0x100u                    /* string holds more than one byte value */
 
@@ -92,13 +99,13 @@ typedef struct {
 } DecState;
 
 LZ_INLINE unsigned read_code(const uint8_t *p, uint64_t bit, unsigned width) {
-    uint64_t v;
-    memcpy(&v, p + (size_t)(bit >> 3), 8);
-    return (unsigned)((LZ_BSWAP64(v) << (bit & 7)) >> (64 - width));
+    uint32_t v;
+    memcpy(&v, p + (size_t)(bit >> 3), 4);
+    return (unsigned)((LZ_BSWAP32(v) << (bit & 7)) >> (32 - width));
 }
 
-LZ_NOINLINE void dec_run(const uint8_t *data, size_t len, uint8_t *out, size_t cap,
-                         unsigned early, DecState *st) {
+LZ_INLINE void dec_run_core(const uint8_t *data, size_t len, uint8_t *out, size_t cap,
+                         unsigned early, DecState *st, int fill_runs) {
     uint32_t dict[ENTRIES + 2];
     uint8_t tail[24];
     const uint8_t *in = data;
@@ -112,7 +119,7 @@ LZ_NOINLINE void dec_run(const uint8_t *data, size_t len, uint8_t *out, size_t c
     size_t edge = 512u - 257u - early;      /* value of n at which width grows */
 
     for (;;) {
-        /* Pad the final seven bytes for read_code. */
+        /* Keep the eight-byte refill boundary shared with the EOI probe. */
         if (!in_tail && (size_t)(bit >> 3) + 8 > len) {
             tail_from = (size_t)(bit >> 3);
             memset(tail, 0, sizeof tail);
@@ -138,67 +145,89 @@ LZ_NOINLINE void dec_run(const uint8_t *data, size_t len, uint8_t *out, size_t c
         } else if (run > ENTRIES + 1 - n) {
             run = ENTRIES + 1 - n;
         }
-        do {
-            const unsigned code = read_code(in, bit, width);
-            bit += width;
-            const size_t slot = n;
-            const size_t i = (size_t)code - CODE_FIRST;     /* wraps below 258 */
-            const uint32_t at = (uint32_t)(op - seg) << 9;
-
-            if (LZ_LIKELY(i < n)) {
-                const uint32_t e0 = dict[i];
-                const uint32_t tag0 = e0 & 0x1FFu;
-                const uint32_t tent = at | tag0;
-                const uint32_t e1 = (i + 1 == slot) ? tent : dict[i + 1];
-                const size_t sl = (size_t)((e1 >> 9) - (e0 >> 9)) + 1;
-                const uint32_t tag = tag0 | ((((e1 ^ tag0) & 0xFFu) + 0xFFu) & TAG_MIXED);
-                dict[slot] = at | tag;
-                const uint8_t *s = seg + (e0 >> 9);
-                const size_t room = (size_t)(oend - op);
-                if (LZ_LIKELY(sl + VEC <= room)) {
-
-                    if (LZ_LIKELY(sl <= VEC)) {
-                        v_store(op, v_load(s));
-                        op[sl - 1] = (uint8_t)e1;
-                    } else if (!(tag & TAG_MIXED)) {
-                        const vec_t v = v_fill(tag);
-                        for (size_t k = 0; k < sl; k += VEC) v_store(op + k, v);
-                    } else {
-                        if (sl <= 2 * VEC) {
-                            v_store(op, v_load(s));
-                            v_store(op + VEC, v_load(s + VEC));
-                        } else {
-                            memcpy(op, s, sl - 1);
-                        }
-                        op[sl - 1] = (uint8_t)e1;
-                    }
-                    op += sl;
-                    n++;
-                } else {
-                    const size_t w = sl < room ? sl : room;
-                    memcpy(op, s, w < sl ? w : sl - 1);
-                    if (w == sl) op[sl - 1] = (uint8_t)e1;
-                    op += w;
-                    n++;
-                    if (w < sl) { end = END_OVERFLOW; goto done; }
-                    if (op == oend) goto full;
-                }
-            } else if (LZ_LIKELY(code < 256)) {
-                dict[slot] = at | code;
-                *op++ = (uint8_t)code;
-                n++;
-                if (op == oend) goto full;
-            } else if (code == CODE_CLEAR) {
-                n = 0;
-                width = 9;
-                edge = 512u - 257u - early;
-                seg = op;
-                break;
-            } else {
-                end = code == CODE_EOI ? END_EOI : END_BAD;
-                goto done;
+        /* Four codes fit in a 64-bit window even at bit offset seven.
+         * Do not cross a width change. CLEAR discards the unused codes.
+         * The fill loop is dominated by stores, so keep it scalar here. */
+        while (run) {
+            const unsigned count = !fill_runs && run >= 4 ? 4 : 1;
+            run -= count;
+            uint64_t bits = 0;
+            if (!fill_runs) {
+                memcpy(&bits, in + (bit >> 3), 8);
+                bits = LZ_BSWAP64(bits) << (bit & 7);
             }
-        } while (--run);
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 4
+#endif
+            for (unsigned j = 0; j < count; ++j) {
+                const unsigned code = fill_runs ? read_code(in, bit, width)
+                                                : (unsigned)(bits >> (64 - width));
+                bits <<= width;
+                bit += width;
+                const size_t slot = n;
+                const size_t i = (size_t)code - CODE_FIRST;     /* wraps below 258 */
+                const uint32_t at = (uint32_t)(op - seg) << (fill_runs ? 9 : 0);
+
+                if (LZ_LIKELY(i < n)) {
+                    /* Only KwKwK lacks a final byte in the output history. */
+                    const int self = i + 1 == slot;
+                    const uint32_t e0 = dict[i];
+                    const uint32_t tag0 = fill_runs ? (e0 & 0x1FFu) : 0;
+                    if (!fill_runs) dict[slot] = at;
+                    const uint32_t e1 = (fill_runs && self) ? (at | tag0) : dict[i + 1];
+                    const unsigned shift = fill_runs ? 9 : 0;
+                    const size_t sl = (size_t)((e1 >> shift) - (e0 >> shift)) + 1;
+                    const uint32_t tag = fill_runs
+                        ? tag0 | ((((e1 ^ tag0) & 0xFFu) + 0xFFu) & TAG_MIXED) : 0;
+                    if (fill_runs) dict[slot] = at | tag;
+                    const uint8_t *s = seg + (e0 >> shift);
+                    const size_t room = (size_t)(oend - op);
+                    if (LZ_LIKELY(sl + VEC <= room)) {
+
+                        /* The slack check bounds the last full vector. For KwKwK
+                         * the last byte is fixed up after the copy. */
+                        if (LZ_LIKELY(sl <= VEC)) {
+                            v_store(op, v_load(s));
+                        } else if (fill_runs && !(tag & TAG_MIXED)) {
+                            const vec_t v = v_fill(tag);
+                            for (size_t k = 0; k < sl; k += VEC) v_store(op + k, v);
+                        } else {
+                            for (size_t k = 0; k < sl; k += VEC) v_store(op + k, v_load(s + k));
+                        }
+                        if (LZ_UNLIKELY(self)) op[sl - 1] = fill_runs ? (uint8_t)e1 : s[0];
+                        op += sl;
+                        n++;
+                    } else {
+                        const size_t w = sl < room ? sl : room;
+                        if (self && w == sl) {
+                            memcpy(op, s, sl - 1);
+                            op[sl - 1] = s[0];
+                        } else {
+                            memcpy(op, s, w);
+                        }
+                        op += w;
+                        n++;
+                        if (w < sl) { end = END_OVERFLOW; goto done; }
+                        if (op == oend) goto full;
+                    }
+                } else if (LZ_LIKELY(code < 256)) {
+                    dict[slot] = fill_runs ? at | code : at;
+                    *op++ = (uint8_t)code;
+                    n++;
+                    if (op == oend) goto full;
+                } else if (code == CODE_CLEAR) {
+                    n = 0;
+                    width = 9;
+                    edge = 512u - 257u - early;
+                    seg = op;
+                    run = 0;
+                    break;
+                } else {
+                    end = code == CODE_EOI ? END_EOI : END_BAD;
+                    goto done;
+                }
+            }
+        }
 
         if (width < 12 && n == edge) {
             width++;
@@ -215,6 +244,15 @@ done:
     st->n = n;
     st->width = width;
     st->end = end;
+}
+
+LZ_NOINLINE void dec_run(const uint8_t *data, size_t len, uint8_t *out, size_t cap,
+                         unsigned early, DecState *st) {
+    /* Compile both loops with a constant flag. No per-code mode branch. */
+    if (len && cap / len >= LZW_FILL_RATIO)
+        dec_run_core(data, len, out, cap, early, st, 1);
+    else
+        dec_run_core(data, len, out, cap, early, st, 0);
 }
 
 static int dec_terminated(const uint8_t *data, size_t len, const DecState *st, unsigned early) {
@@ -256,191 +294,238 @@ static int64_t dec_prefix_sparse(const uint8_t *data, size_t len, uint8_t *out, 
     return -1;
 }
 
-/* Dense dictionary entries store position and length as two 32-bit fields. */
+#define TAB_SIZE 4096u                  /* codes are 12 bits; one more slot as a sink */
+#define SHORT    16u                    /* strings copied by one vector move */
 
-#define DENSE_MAX_CODE 4095
-#define DENSE_CSIZE    (DENSE_MAX_CODE + 2)
+#define LZ_ROW(h) h+0,h+1,h+2,h+3,h+4,h+5,h+6,h+7,h+8,h+9,h+10,h+11,h+12,h+13,h+14,h+15
+static const uint8_t lit_bytes[256 + SHORT] = {
+    LZ_ROW(0x00), LZ_ROW(0x10), LZ_ROW(0x20), LZ_ROW(0x30), LZ_ROW(0x40), LZ_ROW(0x50),
+    LZ_ROW(0x60), LZ_ROW(0x70), LZ_ROW(0x80), LZ_ROW(0x90), LZ_ROW(0xA0), LZ_ROW(0xB0),
+    LZ_ROW(0xC0), LZ_ROW(0xD0), LZ_ROW(0xE0), LZ_ROW(0xF0)
+};
 
-#ifndef LZW_WILD_MAX
-#define LZW_WILD_MAX 64
-#endif
-
-#if defined(LZ_SSE2)
-#define LZW_COPY16(d, s) _mm_storeu_si128((__m128i *)(d), _mm_loadu_si128((const __m128i *)(s)))
+LZ_INLINE void copy16(uint8_t *d, const uint8_t *s) {
+#if defined(__AVX2__) || defined(LZ_SSE2)
+    _mm_storeu_si128((__m128i *)d, _mm_loadu_si128((const __m128i *)s));
 #else
-#define LZW_COPY16(d, s) memmove((d), (s), 16)
+    uint8_t t[16];
+    memcpy(t, s, 16);
+    memcpy(d, t, 16);
 #endif
-
-#define INFO_MAKE(pos, len) (((uint64_t)(pos) << 32) | (uint64_t)(len))
-#define INFO_LEN(i)         ((uint32_t)(i))
-#define INFO_POS(i)         ((uint32_t)((i) >> 32))
-
-LZ_INLINE uint64_t load_be64(const uint8_t *p) {
-    uint64_t v; memcpy(&v, p, 8); return LZ_BSWAP64(v);
 }
 
-LZ_NOINLINE int64_t dec_dense(const uint8_t *LZ_RESTRICT data, size_t len,
-                              uint8_t *LZ_RESTRICT out, size_t out_cap,
-                              int early_change, size_t *produced) {
-    uint64_t d_info[DENSE_CSIZE];
-    const uint8_t *bp = data, *bp_end = data + len;
-    uint64_t bitbuf = 0;
-    unsigned bits_left = 0;
-    unsigned nbits = 9;
-    int next_code = CODE_FIRST;
-    int bump_at = early_change ? 511 : 512;
-    uint8_t *op = out, *op_end = out + out_cap;
-    int old_len = 0;                 /* length of previous string; 0 = none yet */
-    int64_t result = -1;
-    uint32_t code = 0;
+/* Low 16 bits store length. Use only after checking that all addresses
+ * of this strip and the static literal table fit the upper 48-bit field. */
+LZ_INLINE uint64_t entry_of(const uint8_t *s, size_t n) {
+    return ((uint64_t)(uintptr_t)s << 16) | n;
+}
+LZ_INLINE const uint8_t *entry_src(uint64_t e) {
+    return (const uint8_t *)(uintptr_t)(e >> 16);
+}
 
-/* The next refill overlaps the low bits already in the buffer. */
-#define FILL() do {                                                 \
-    if (LZ_LIKELY((size_t)(bp_end - bp) >= 8)) {                     \
-        bitbuf |= load_be64(bp) >> bits_left;                        \
-        bp += (63 - bits_left) >> 3;                                 \
-        bits_left |= 56;                                             \
-    } else {                                                         \
-        while (bits_left <= 56 && bp < bp_end) {                     \
-            bitbuf |= (uint64_t)*bp++ << (56 - bits_left);           \
-            bits_left += 8;                                          \
-        }                                                            \
-    }                                                                \
-} while (0)
+typedef struct {
+    uint64_t tab[TAB_SIZE + 1];
+    const uint8_t *in;
+    uint8_t *oend;
+    /* loop state between runs */
+    uint8_t *op;
+    uint8_t *run;                       /* last string known to be one byte value */
+    uint64_t bit;
+    uint64_t next;                      /* previous string plus one byte, not yet stored */
+    size_t top;                         /* code the next string completes; 0: none yet */
+} Dec;
 
-/* Append the first byte of this string to the previous one. */
-#define ADD_CODE() do {                                             \
-    if (old_len != 0 && next_code <= DENSE_MAX_CODE) {               \
-        const uint32_t add_pos =                                    \
-            (uint32_t)((size_t)(op - out) - (size_t)old_len);        \
-        const uint32_t add_len = (uint32_t)old_len + 1u;             \
-        d_info[next_code] = INFO_MAKE(add_pos, add_len);             \
-        next_code++;                                                 \
-        if (LZ_UNLIKELY(next_code == bump_at)) {                     \
-            nbits++;                                                 \
-            bump_at = nbits == 12 ? DENSE_MAX_CODE + 2               \
-                                  : (1 << nbits) - (early_change ? 1 : 0); \
-        }                                                            \
-    }                                                                \
-} while (0)
+enum { RUN_MORE, RUN_CLEAR, RUN_END };
 
-    for (;;) {
+/* Decodes `count` codes of one width. `width` is a constant in every instance,
+ * so the shifts are immediates and the loop needs few registers. */
+LZ_INLINE int dec_codes(Dec *d, const unsigned width, size_t count, int *end) {
+    const uint8_t *const in = d->in;
+    uint8_t *const oend = d->oend;
+    uint8_t *op = d->op;
+    uint64_t bit = d->bit, next = d->next;
+    size_t top = d->top;
+    int rc = RUN_MORE;
 
-        if (LZ_UNLIKELY(bits_left < nbits)) {
-            FILL();
-            if (LZ_UNLIKELY(bits_left < nbits)) {
-                if (!produced && op > out) result = (int64_t)(op - out);
+    do {
+        const unsigned code = read_code(in, bit, width);
+        bit += width;
+        const size_t room = (size_t)(oend - op);
+        size_t n, w;
+
+        if (LZ_LIKELY(code < top)) {
+            const uint64_t e = d->tab[code];
+            n = (uint16_t)e;
+            w = n;
+            const uint8_t *s = entry_src(e);
+            /* s + n <= op here, except literals, which live in lit_bytes. */
+            if (LZ_LIKELY(n - 1 < SHORT && room >= SHORT)) {
+                copy16(op, s);
+            } else if (n > SHORT && n <= room) {
+                if (n <= 2 * SHORT && room >= 2 * SHORT) {
+                    copy16(op, s);
+                    copy16(op + SHORT, s + SHORT);
+                } else {
+                    memcpy(op, s, n);
+                }
+            } else if (n) {             /* last few bytes of the output */
+                if (w > room) w = room;
+                memcpy(op, s, w);
+            } else {                    /* CLEAR or EOI */
+                if (code == CODE_EOI) {
+                    *end = END_EOI;
+                    rc = RUN_END;
+                } else {
+                    rc = RUN_CLEAR;
+                }
                 break;
             }
-        }
-        code = (uint32_t)(bitbuf >> (64 - nbits));
-        bitbuf <<= nbits;
-        bits_left -= nbits;
-
-        /* Literal, control code, KwKwK or invalid reference. */
-        if (LZ_UNLIKELY(code - (uint32_t)CODE_FIRST >=
-                        (uint32_t)(next_code - CODE_FIRST))) {
-            if (LZ_LIKELY(code < 256)) {
-                if (LZ_UNLIKELY(op >= op_end)) {
-                    if (!produced) result = (int64_t)out_cap;
-                    goto rejected_code;
-                }
-                ADD_CODE();
-                *op++ = (uint8_t)code;
-                old_len = 1;
-                continue;
-            }
-            if (code == CODE_EOI) { result = (int64_t)(op - out); break; }
-            if (code == CODE_CLEAR) {
-                next_code = CODE_FIRST;
-                nbits = 9;
-                bump_at = early_change ? 511 : 512;
-                old_len = 0;
-                continue;
-            }
-            if ((int)code == next_code && old_len != 0) {
-                /* KwKwK: previous string followed by its first byte. */
-                const size_t n = (size_t)old_len, need = n + 1;
-                const size_t room = (size_t)(op_end - op);
-                uint8_t *src = op - n;
-                if (LZ_UNLIKELY(need > room)) {
-                    if (room > 0) memcpy(op, src, room);
-                    op = op_end;
-                    if (!produced) result = (int64_t)out_cap;
-                    if (room == 0) goto rejected_code;
-                    goto finish;
-                }
-
-                if (room >= n + 16) {
-                    for (size_t i = 0; i < n; i += 16) LZW_COPY16(op + i, src + i);
-                } else {
-                    memcpy(op, src, n);
-                }
-                op[n] = src[0];
-                ADD_CODE();
-                op += need;
-                old_len = (int)need;
-                continue;
-            }
-            if (!produced && op > out) result = (int64_t)(op - out);
-            goto rejected_code;
-        }
-
-        const uint64_t info = d_info[code];
-        const uint32_t slen = INFO_LEN(info);
-        const uint8_t *src = out + INFO_POS(info);
-        const size_t room = (size_t)(op_end - op);
-        if (LZ_LIKELY(room >= (size_t)slen + 16)) {
-
-            if (LZ_LIKELY(slen <= 16)) {
-                LZW_COPY16(op, src);
-            } else if (slen <= LZW_WILD_MAX) {
-                const uint8_t *s_ = src;
-                uint8_t *d_ = op, *e_ = op + slen;
-                do { LZW_COPY16(d_, s_); d_ += 16; s_ += 16; } while (d_ < e_);
-            } else {
-                memcpy(op, src, slen);
-            }
         } else {
-            if (LZ_UNLIKELY((size_t)slen > room)) {
-                if (room > 0) memcpy(op, src, room);
-                op = op_end;
-                if (!produced) result = (int64_t)out_cap;
-                if (room == 0) goto rejected_code;
-                goto finish;
+            if (code != top) {
+                *end = END_BAD;
+                rc = RUN_END;
+                break;
             }
-            memcpy(op, src, slen);
+            /* The string being defined right now: the previous one plus its own
+             * first byte, i.e. the source runs into the destination. */
+            n = (uint16_t)next;
+            w = n <= room ? n : room;
+            const uint8_t *s = entry_src(next);
+            if (n == 2 || s == d->run) {
+                /* grown from a single byte: a run, fill it without reading */
+                memset(op, s[0], w);
+                d->run = op;
+            } else {
+                memcpy(op, s, w < n ? w : n - 1);
+                if (w == n) op[n - 1] = s[0];
+            }
         }
-        ADD_CODE();
-        op += slen;
-        old_len = (int)slen;
-    }
-    goto check_old_eoi;
 
-rejected_code:
-    if (produced && op == op_end) {          /* un-read the code for the EOI probe */
-        bits_left += nbits;
-        bitbuf = (bitbuf >> nbits) | ((uint64_t)code << (64 - nbits));
-    }
-check_old_eoi:
+        d->tab[top] = next;
+        next = entry_of(op, n + 1);
+        top += top < TAB_SIZE;      /* parks on the sink once the table is full */
+        op += w;
+        if (LZ_UNLIKELY(op == oend)) {
+            *end = w < n ? END_OVERFLOW : END_FULL;
+            rc = RUN_END;
+            break;
+        }
+    } while (--count);
 
-    if (produced && result < 0 && op == op_end && nbits > 9 &&
-        next_code == (1 << (nbits - 1)) - (early_change ? 1 : 0)) {
-        if (bits_left < nbits) FILL();
-        if (bp == bp_end && bits_left >= nbits - 1 && bits_left <= nbits + 6 &&
-            (bitbuf >> (65 - nbits)) == CODE_EOI && (bitbuf << (nbits - 1)) == 0)
-            result = (int64_t)out_cap;
+    d->op = op;
+    d->bit = bit;
+    d->next = next;
+    d->top = top;
+    return rc;
+}
+
+/* Out of line on purpose: keeps the hot loop's register allocation independent
+ * of the callers under -flto. */
+LZ_NOINLINE void dense_run(const uint8_t *data, size_t len, uint8_t *out, size_t cap,
+                         unsigned early, DecState *st) {
+    Dec d;
+    uint8_t tail[24];
+    uint64_t tail_bits = 0;
+    size_t tail_from = 0;
+    int in_tail = 0, end = END_SHORT;
+    unsigned width = 9;
+
+    d.in = data;
+    d.op = out;
+    d.oend = out + cap;
+    d.run = NULL;
+    d.bit = 0;
+    d.next = 0;
+    d.top = 0;
+    for (unsigned c = 0; c < 256; c++) d.tab[c] = entry_of(lit_bytes + c, 1);
+    d.tab[CODE_CLEAR] = d.tab[CODE_EOI] = 0;
+
+    while (d.op < d.oend) {
+        /* The last 7 bytes are decoded from a zero-padded copy, so the inner
+         * loop never checks the input. */
+        if (!in_tail && (size_t)(d.bit >> 3) + 8 > len) {
+            tail_from = (size_t)(d.bit >> 3);
+            memset(tail, 0, sizeof tail);
+            memcpy(tail, data + tail_from, len - tail_from);
+            d.in = tail;
+            tail_bits = (uint64_t)(len - tail_from) * 8;
+            d.bit &= 7;
+            in_tail = 1;
+        }
+        size_t count;                   /* codes readable without input checks */
+        if (!in_tail)
+            count = (size_t)((((uint64_t)len - 7) * 8 - d.bit + width - 1) / width);
+        else
+            count = tail_bits > d.bit ? (size_t)((tail_bits - d.bit) / width) : 0;
+        if (!count)
+            break;
+
+        if (!d.top) {                   /* first code after CLEAR: a literal */
+            const unsigned code = read_code(d.in, d.bit, width);
+            d.bit += width;
+            if (code < 256) {
+                d.next = entry_of(d.op, 2);
+                *d.op++ = (uint8_t)code;
+                d.top = CODE_FIRST;
+            } else if (code != CODE_CLEAR) {
+                end = code == CODE_EOI ? END_EOI : END_BAD;
+                goto done;
+            }
+            continue;
+        }
+        if (width < 12) {               /* codes left at this width */
+            const size_t left = ((size_t)1 << width) - early - d.top;
+            if (count > left) count = left;
+        }
+
+        int rc;
+        switch (width) {
+        case 9:  rc = dec_codes(&d, 9, count, &end); break;
+        case 10: rc = dec_codes(&d, 10, count, &end); break;
+        case 11: rc = dec_codes(&d, 11, count, &end); break;
+        default: rc = dec_codes(&d, 12, count, &end); break;
+        }
+        if (rc == RUN_END)
+            goto done;
+        if (rc == RUN_CLEAR) {
+            d.top = 0;
+            width = 9;
+        } else if (width < 12 && d.top == ((size_t)1 << width) - early) {
+            width++;
+        }
     }
-finish:
-#undef FILL
-#undef ADD_CODE
-    if (produced) *produced = (size_t)(op - out);
-    return result;
+    if (d.op == d.oend) end = END_FULL;
+
+done:
+    if (end == END_FULL && width < 12 && d.top == ((size_t)1 << width) - early)
+        width++;
+    st->bit = (uint64_t)tail_from * 8 + d.bit;
+    st->got = (size_t)(d.op - out);
+    st->n = d.top ? d.top - 257 : 0;
+    st->width = width;
+    st->end = end;
+}
+
+
+static int64_t dec_dense(const uint8_t *data, size_t len, uint8_t *out, size_t cap,
+                         int early_change, size_t *produced) {
+    const unsigned early = early_change != 0;
+    DecState st;
+    if ((((uint64_t)(uintptr_t)(out + cap - 1) |
+          (uint64_t)(uintptr_t)(lit_bytes + 255)) >> 48) != 0)
+        dec_run(data, len, out, cap, early, &st);
+    else
+        dense_run(data, len, out, cap, early, &st);
+    if (!produced && st.got) return (int64_t)st.got;
+    if (produced) *produced = st.got;
+    if (st.end == END_EOI || (st.end == END_FULL && dec_terminated(data, len, &st, early)))
+        return (int64_t)st.got;
+    return -1;
 }
 
 /* Use the compact dictionary for long runs. Set to 0 to force it. */
 #ifndef LZW_SPARSE_RATIO
-#define LZW_SPARSE_RATIO 8
+#define LZW_SPARSE_RATIO 4
 #endif
 
 int64_t lzw_decompress_prefix(const uint8_t *data, size_t len, uint8_t *out, size_t cap,
@@ -459,9 +544,16 @@ int64_t lzw_decompress_prefix(const uint8_t *data, size_t len, uint8_t *out, siz
 
 int64_t lzw_decompress_ex(const uint8_t *data, size_t len, uint8_t *out, size_t out_cap,
                           int early_change) {
-    size_t got = 0;
-    const int64_t r = lzw_decompress_prefix(data, len, out, out_cap, early_change, &got);
-    return got ? (int64_t)got : r;
+    if (!data || (!out && out_cap) || len > PTRDIFF_MAX || out_cap > PTRDIFF_MAX || out_cap > UINT32_MAX)
+        return -1;
+    if (!out_cap) return 0;
+    if (LZW_SPARSE_RATIO == 0 || (len && out_cap / len >= (size_t)LZW_SPARSE_RATIO)) {
+        DecState st;
+        dec_run(data, len, out, out_cap, early_change != 0, &st);
+        return (st.got || st.end == END_EOI) ? (int64_t)st.got : -1;
+    }
+    /* Inline the count-only variant without preview bookkeeping. */
+    return dec_dense(data, len, out, out_cap, early_change, NULL);
 }
 
 /* Strip decoding. */
@@ -469,8 +561,8 @@ int64_t lzw_decompress_ex(const uint8_t *data, size_t len, uint8_t *out, size_t 
 /* Retry short strips with the alternate width rule, then zero-pad. */
 static size_t dec_strip(const uint8_t *data, size_t len, uint8_t *dst, size_t cap,
                         int early_change, uint8_t **alt, size_t alt_cap) {
-    size_t got = 0;
-    (void)lzw_decompress_prefix(data, len, dst, cap, early_change, &got);
+    const int64_t n = lzw_decompress_ex(data, len, dst, cap, early_change);
+    size_t got = n > 0 ? (size_t)n : 0;
     if (LZ_UNLIKELY(got < cap)) {
         if (len && (*alt || (*alt = (uint8_t *)malloc(alt_cap)) != NULL)) {
             size_t other = 0;
@@ -505,6 +597,7 @@ int lzw_decompress_one_strip(const uint8_t *filedata, size_t file_size,
     return got == cap ? 0 : -1;
 }
 
+
 int lzw_decompress_strips(const uint8_t *filedata, size_t file_size,
                           const uint32_t *strip_offsets, const uint32_t *strip_byte_counts,
                           int n_strips, int rows_per_strip, int width, int height,
@@ -537,6 +630,7 @@ int lzw_decompress_strips(const uint8_t *filedata, size_t file_size,
     {
         uint8_t *alt = NULL;
         int local = INT_MAX;
+        TCStripRepeat repeat = {0};
 #ifdef _OPENMP
 #pragma omp for schedule(dynamic)
 #endif
@@ -547,12 +641,19 @@ int lzw_decompress_strips(const uint8_t *filedata, size_t file_size,
             uint8_t *dst = out + y0 * rb;
             const size_t cap = rows * rb, off = strip_offsets[s], cnt = strip_byte_counts[s];
             size_t got = 0;
-            if (off <= file_size && cnt <= file_size - off)
-                got = dec_strip(filedata + off, cnt, dst, cap, early_change, &alt, full);
-            else
+            if (off <= file_size && cnt <= file_size - off) {
+                const uint8_t *src = filedata + off;
+                if (tc_strip_repeat(&repeat, src, cnt, dst, cap)) {
+                    got = cap;
+                } else {
+                    got = dec_strip(src, cnt, dst, cap, early_change, &alt, full);
+                    if (got == cap) tc_strip_remember(&repeat, src, cnt, dst, cap, total);
+                }
+            } else
                 memset(dst, 0, cap);
             if (got != cap && s < local) local = s;
         }
+        tc_strip_finish(&repeat);
         free(alt);
 #ifdef _OPENMP
 #pragma omp critical(lzw_fail)
@@ -567,7 +668,7 @@ int lzw_decompress_strips(const uint8_t *filedata, size_t file_size,
 
 /* Encoder. */
 
-#define HASH_BITS 13
+#define HASH_BITS 14
 #define HASH_SIZE (1u << HASH_BITS)
 
 #ifndef LZW_LEGACY_FINAL_CLEAR
@@ -588,13 +689,32 @@ LZ_INLINE void enc_reset(Enc *e) {
 }
 
 LZ_INLINE unsigned hash_of(unsigned prefix, unsigned byte) {
-    return ((byte * 0x9E3779B1u) >> (32 - HASH_BITS)) ^ (prefix << 1);
+    return ((byte * 0x9E3779B1u) >> (32 - HASH_BITS)) ^ (prefix << 2);
 }
 
 LZ_INLINE size_t run_length(const uint8_t *p, size_t avail, size_t limit) {
     if (limit > avail) limit = avail;
     const vec_t ref = v_fill(p[0]);
     size_t r = 0;
+#if defined(LZ_SSE2)
+    while (r + 4 * VEC <= limit) {
+#if defined(__AVX2__)
+        __m256i a = _mm256_cmpeq_epi8(v_load(p+r), ref);
+        __m256i b = _mm256_cmpeq_epi8(v_load(p+r+VEC), ref);
+        __m256i c = _mm256_cmpeq_epi8(v_load(p+r+2*VEC), ref);
+        __m256i d = _mm256_cmpeq_epi8(v_load(p+r+3*VEC), ref);
+        if (_mm256_movemask_epi8(_mm256_and_si256(_mm256_and_si256(a,b),_mm256_and_si256(c,d))) != -1) break;
+#else
+        __m128i a = _mm_cmpeq_epi8(v_load(p+r), ref);
+        __m128i b = _mm_cmpeq_epi8(v_load(p+r+VEC), ref);
+        __m128i c = _mm_cmpeq_epi8(v_load(p+r+2*VEC), ref);
+        __m128i d = _mm_cmpeq_epi8(v_load(p+r+3*VEC), ref);
+        if (_mm_movemask_epi8(_mm_and_si128(_mm_and_si128(a,b),_mm_and_si128(c,d))) != 65535) break;
+#endif
+        r += 4 * VEC;
+    }
+    if (r >= limit) return limit;
+#endif
     while (r + VEC <= avail) {
         const uint32_t m = v_diff(v_load(p + r), ref);
         if (m) {

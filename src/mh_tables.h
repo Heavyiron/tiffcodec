@@ -55,6 +55,9 @@ typedef enum {
     MODE_INVALID
 } G4Mode;
 
+#define MH_PAIR_BITS 12
+extern uint16_t mh_vertical_pair[1u << MH_PAIR_BITS];
+
 #define MODE_DECODE_BITS 7
 #define MODE_DECODE_SIZE (1 << MODE_DECODE_BITS)
 

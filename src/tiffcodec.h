@@ -15,6 +15,11 @@ extern "C" {
 #endif
 
 /* ---- Generic byte-buffer LZW (TIFF6 / Adobe "early change" variant) ---- */
+TC_API int tc_lzw_compress_strips_parallel_ex(const uint8_t *pixels, int width, int height,
+                                    int rows_per_strip, uint8_t **out, size_t *out_len,
+                                    uint32_t **offsets, uint32_t **counts,
+                                    int *n_strips, int nthreads);
+
 TC_API int  tc_lzw_compress(const uint8_t *data, size_t len, uint8_t **out, size_t *out_len);
 /* Returns bytes written, up to out_cap, or -1 if no prefix can be decoded.
  * Fixed-width return preserves the negative error sentinel on Win64. */
@@ -146,7 +151,7 @@ TC_API int tc_lzw_decompress_one_strip(const uint8_t *filedata, size_t file_size
  * the RFC 1950 header magic -- some writers emit bare RFC 1951 without
  * the zlib wrapper, and those files must still open.
  *
- * level: 0 = stored, 1..9 = normal, 10 = archive. Pass 9 for TIFF. */
+ * level: 0 = stored, 1..9 = compression level. Pass 9 for TIFF. */
 
 TC_API int tc_deflate_compress(const uint8_t *data, size_t len, int level,
                                 uint8_t **out, size_t *out_len);
@@ -212,6 +217,18 @@ TC_API int tc_decompress_strips_checked(int compression, const uint8_t *filedata
     const uint32_t *offsets, size_t offsets_len, const uint32_t *counts, size_t counts_len,
     int rows_per_strip, int width, int height, uint8_t *out, size_t out_cap,
     int early_change, int *failed_strip);
+/* One reader per traversal. Keep filedata immutable and alive up to destroy.
+ * Pixels are raw packed MSB-first bytes (FillOrder=1); photometric handling
+ * belongs to the caller. The returned read-only view expires on the next
+ * read or destroy. No sharing a reader between concurrent traversals. */
+typedef struct TCStripReader TCStripReader;
+TC_API TCStripReader *tc_strip_reader_create(int compression, const uint8_t *filedata,
+                                             size_t file_size, int width, int max_rows);
+/* Returns 0 on decode, 1 on exact reuse, -1 on error (*pixels is NULL). */
+TC_API int tc_strip_reader_read(TCStripReader *r, uint32_t offset, uint32_t count,
+                                int rows, const uint8_t **pixels);
+TC_API void tc_strip_reader_destroy(TCStripReader *r);
+
 TC_API int tc_decompress_one_strip_checked(int compression, const uint8_t *filedata, size_t file_size,
     uint32_t offset, uint32_t count, int width, int rows, uint8_t *out, size_t out_cap,
     uint8_t *scratch, size_t scratch_cap);

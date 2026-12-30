@@ -14,6 +14,7 @@
 MHDecodeEntry mh_white_decode_tbl[WHITE_DECODE_SIZE];
 MHDecodeEntry mh_black_decode_tbl[BLACK_DECODE_SIZE];
 MHModeDecodeEntry mh_mode_decode_tbl[MODE_DECODE_SIZE];
+uint16_t mh_vertical_pair[1u << MH_PAIR_BITS];
 
 uint16_t mh_term_code[2][64];
 uint8_t  mh_term_bits[2][64];
@@ -338,6 +339,22 @@ void mh_tables_init(void) {
                 MHModeDecodeEntry entry = { (uint8_t)m, mode_delta[m], bits, 0 };
                 for (uint32_t j = 0; j < count; j++)
                     mh_mode_decode_tbl[base + j] = entry;
+            }
+
+            /* 8 KiB table. Zero means scalar fallback. The low nibble
+             * counts consumed bits; the other two fields hold biased deltas.
+             * Zero padding the second lookup is safe only when the complete
+             * second code fits in this prefix. */
+            for (unsigned i = 0; i < (1u << MH_PAIR_BITS); ++i) {
+                unsigned window = i << (2 * MODE_DECODE_BITS - MH_PAIR_BITS);
+                MHModeDecodeEntry a = mh_mode_decode_tbl[window >> MODE_DECODE_BITS];
+                if (a.kind < MODE_V0 || a.kind > MODE_VL3) continue;
+                unsigned j = (window >> (MODE_DECODE_BITS - a.bits)) & (MODE_DECODE_SIZE - 1);
+                MHModeDecodeEntry b = mh_mode_decode_tbl[j];
+                if (b.kind < MODE_V0 || b.kind > MODE_VL3 || a.bits + b.bits > MH_PAIR_BITS)
+                    continue;
+                mh_vertical_pair[i] = (uint16_t)((a.bits + b.bits) |
+                    ((a.delta + 3) << 4) | ((b.delta + 3) << 8));
             }
 
             /* Release store: every table write above happens-before any

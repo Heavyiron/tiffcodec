@@ -3,6 +3,11 @@
 #include <stdint.h>
 #include <stddef.h>
 
+int lzw_compress_strips_parallel_ex(const uint8_t *pixels, int width, int height,
+                                    int rows_per_strip, uint8_t **out, size_t *out_len,
+                                    uint32_t **offsets, uint32_t **counts,
+                                    int *n_strips, int nthreads);
+
 int lzw_compress(const uint8_t *data, size_t len, uint8_t **out, size_t *out_len);
 int64_t lzw_decompress_prefix(const uint8_t *data, size_t len, uint8_t *out, size_t cap,
                               int early_change, size_t *produced);

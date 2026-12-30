@@ -7,7 +7,10 @@ Supports resolution tags and splits tall images into multiple strips.
 import struct
 import os
 from concurrent.futures import ThreadPoolExecutor
-import tiffcodec
+if __package__:
+    from . import tiffcodec
+else:
+    import tiffcodec
 
 _COMPRESSION_TAG = {"g4": 4, "lzw": 5, "deflate": 8}
 
@@ -216,3 +219,24 @@ def write_tiff(path, packed_bits, width, height, compression="g4",
 # Backwards-compatible aliases (previous message used these names).
 def write_g4_tiff(path, packed_bits, width, height, **kw):
     return write_tiff(path, packed_bits, width, height, compression="g4", **kw)
+
+def transcode_tiff(ct, output, compression, *, dpi, level=9):
+    """Write one classic TIFF to a new seekable binary stream. Metadata is
+    limited to dimensions, polarity, strip layout, compression and supplied DPI.
+    """
+    if output.tell() != 0 or ct.photometric not in (0, 1):
+        raise ValueError("Expected new stream and bilevel photometric")
+    codec = compression.lower()
+    offsets, counts = [], []
+    output.write(b"II\x2a\x00\x00\x00\x00\x00")
+    for payload in tiffcodec.iter_transcoded_strips(ct, codec, level):
+        offsets.append(output.tell())
+        counts.append(len(payload))
+        if offsets[-1] + counts[-1] + 8 * len(offsets) + 256 >= 2**32:
+            raise OverflowError("Output exceeds classic TIFF limits")
+        output.write(payload)
+        if len(payload) & 1:
+            output.write(b"\x00")
+    _write_ifd(output, 4, ct.width, ct.height, codec, offsets, counts,
+               min(ct.rows_per_strip, ct.height), dpi, ct.photometric)
+    output.seek(0, os.SEEK_END)

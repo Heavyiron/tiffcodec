@@ -10,6 +10,37 @@ import tiffcodec as tc
 
 
 class InstalledWheel(unittest.TestCase):
+    def test_strip_pipeline(self):
+        raw = b"\x80\x40" * 5 + b"\x20"
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "in.tif"
+            for codec in ("lzw", "deflate", "g4"):
+                tc.write_tiff(src, raw, 7, 11, rows_per_strip=2, compression=codec)
+                ct = tc.read_compressed_tiff(src)
+                blocks = list(tc.iter_packed_strips(ct))
+                self.assertEqual([x.same for x in blocks], [False] + [True]*4 + [False])
+                self.assertEqual(tc.ink_pixels(blocks, 7), 11)
+                self.assertEqual(tc.ink_pixels(blocks, 7, 1), 66)
+                scaled = list(tc.scale_rows(blocks, 7, 2, 3))
+                self.assertEqual(b"".join(x.data for x in scaled),
+                                 bytes(raw[j*3//2] for j in range(8)))
+                filtered = tc.map_neighbors(blocks, 7, 1, lambda a, b, c: b)
+                self.assertEqual([x.same for x in filtered],
+                                 [False, False, True, True, False, False])
+                for target in ("lzw", "g4", "deflate"):
+                    payloads = list(tc.iter_transcoded_strips(ct, target))
+                    self.assertIs(payloads[0], payloads[1])
+                    self.assertEqual(payloads, list(tc.encode_blocks(blocks, 7, target)))
+                    dest = Path(tmp) / "out.tif"
+                    with dest.open("wb") as stream:
+                        tc.transcode_tiff(ct, stream, target, dpi=600)
+                    decoded = tc.read_compressed_tiff(dest)
+                    self.assertEqual(decoded.photometric, ct.photometric)
+                    self.assertEqual(b"".join(x.data for x in tc.iter_packed_strips(decoded)), raw)
+                ct.strip_offsets[1] = len(ct.filedata)
+                with self.assertRaises(ValueError):
+                    list(tc.iter_transcoded_strips(ct, "g4"))
+
     def test_short_lzw_strip_is_an_error(self):
         for pixels in (b"\x80\x01", bytes(65536)):
             encoded = tc.lzw_compress(pixels)

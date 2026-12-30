@@ -35,7 +35,9 @@ def _compress_strip(compression, chunk, width, h):
         return tc.g4_compress(chunk, width, h)
     elif compression == "lzw":
         return tc.lzw_compress(chunk)
-    raise ValueError("compression must be 'g4' or 'lzw'")
+    if compression == "deflate":
+        return tc.deflate_compress(chunk, level=9)
+    raise ValueError("Expected g4, lzw or deflate")
 
 
 def _item_placed_bounds(item):
@@ -71,6 +73,9 @@ def render_sheet_streaming(out_path, items, canvas_w, canvas_h,
     texturizing -- pass the same pixel values you'd pass directly to
     tc.clean_isolated_dots().
     """
+    compression = compression.lower()
+    if compression not in ("g4", "lzw", "deflate"):
+        raise ValueError("Expected g4, lzw or deflate")
     row_bytes = tc.row_bytes(canvas_w)
     if rows_per_strip is None:
         rows_per_strip = max(1, min(canvas_h, (4 * 1024 * 1024) // max(1, row_bytes)))

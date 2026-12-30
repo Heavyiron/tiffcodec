@@ -2,7 +2,7 @@
 
 A C library for large **1-bit TIFFs**, with Python bindings and helpers for reading and writing packed images. It supports TIFF LZW, CCITT Group 4 (T.6) and zlib-wrapped Deflate. Rows stay packed at eight pixels per byte during compression, cropping, rotation and copying.
 
-[Streaming](#process-a-sheet-without-allocating-the-full-raster) · [Image operations](#working-directly-with-packed-1-bit-images) · [Benchmarks](benchmarks/README.md) · [Build](#build) · [Windows DLLs](https://github.com/Heavyiron/tiffcodec/releases/tag/v1.0.2)
+[Streaming](#process-a-sheet-without-allocating-the-full-raster) · [Image operations](#working-directly-with-packed-1-bit-images) · [Benchmarks](benchmarks/README.md) · [Build](#build) · [Windows DLLs](https://github.com/Heavyiron/tiffcodec/releases/tag/v1.0.3)
 
 ## Install on Windows x64
 
@@ -15,6 +15,25 @@ python -m pip install tiffcodec
 For Pillow previews use `python -m pip install "tiffcodec[pillow]"`. The loader selects v3 when Windows reports AVX2. Set `$env:TIFFCODEC_CPU = "v2"` before importing the package on machines without full x86-64-v3 support.
 
 For Linux or local development see [Build](#build). To run the examples against a source checkout after building, set `PYTHONPATH` to the repository's `python` directory and import `read_1bit_tiff` from `tiff_reader` and `write_tiff` from `tiff_container`.
+
+## Reuse repeated strips in 1.0.3
+
+For stripped 1-bit LZW, Group 4 and Deflate input, the reader compares adjacent compressed strips of equal height. Identical strips share the decoded pixels. Direct transcoding also reuses the encoded bytes.
+
+~~~python
+import tiffcodec as tc
+
+src = tc.read_compressed_tiff("input.tif")
+black = tc.ink_pixels(tc.iter_packed_strips(src), src.width, src.photometric)
+with open("output.tif", "xb") as out:
+    tc.transcode_tiff(src, out, "deflate", dpi=1200)
+~~~
+
+Each operation above makes one pass. Compressed input stays in memory. The full decoded image is never allocated. Use FillOrder 1 and Predictor 1. The writer produces a single classic TIFF with the original dimensions, polarity and strip boundaries. Supply the desired DPI explicitly. Other metadata is omitted.
+
+`iter_packed_strips` yields immutable blocks with a `same` flag. Keep them in order. `scale_rows` supports vertical nearest-neighbor scaling with a continuous phase. `map_neighbors` accepts a position-independent filter with a radius up to one regular strip. `encode_blocks` yields compressed payloads. The native API adds `tc_strip_reader_create`, `tc_strip_reader_read` and `tc_strip_reader_destroy`.
+
+On a 709 MB packed 1-bit blank image with 168 repeated strips out of 170, in-memory transcoding on a Core i3-13100 took 14.89 → 1.27 ms for LZW, 13.43 → 1.28 ms for G4 and 30.77 → 1.49 ms for Deflate level 9. Both paths reused decoded pixels. The second also reused encoded output. These are single-thread medians of eight runs excluding disk I/O. Images without repeated strips should see little benefit from this optimization.
 
 ## Process a sheet without allocating the full raster
 

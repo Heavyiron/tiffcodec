@@ -196,6 +196,16 @@ _lib.tc_g4_compress_strips_parallel_ex.argtypes = [
     ctypes.POINTER(ctypes.POINTER(ctypes.c_uint32)),
     ctypes.POINTER(ctypes.c_int), ctypes.c_int]
 _lib.tc_g4_compress_strips_parallel_ex.restype = ctypes.c_int
+_lib.tc_lzw_compress_strips_parallel_ex.argtypes = _lib.tc_g4_compress_strips_parallel_ex.argtypes
+_lib.tc_lzw_compress_strips_parallel_ex.restype = ctypes.c_int
+_lib.tc_strip_reader_create.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_size_t,
+                                        ctypes.c_int, ctypes.c_int]
+_lib.tc_strip_reader_create.restype = ctypes.c_void_p
+_lib.tc_strip_reader_read.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
+                                      ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)]
+_lib.tc_strip_reader_read.restype = ctypes.c_int
+_lib.tc_strip_reader_destroy.argtypes = [ctypes.c_void_p]
+_lib.tc_strip_reader_destroy.restype = None
 
 # -- 1bpp bit ops -----------------------------------------------------------
 
@@ -617,6 +627,27 @@ def g4_compress_strips(packed_bits, width: int, height: int, rows_per_strip: int
         ctypes.byref(n), threads)
     if rc != 0:
         raise RuntimeError("g4_compress_strips failed")
+    return G4StripResult(out_ptr, out_len.value, offs, cnts, n.value)
+
+
+def lzw_compress_strips(packed_bits, width: int, height: int, rows_per_strip: int,
+                       threads: int = 0) -> "G4StripResult":
+    """Compresses a whole 1bpp image to independent LZW strips in ONE native call (OpenMP over
+    strips; threads=0 inherits the calling thread's OpenMP width). See G4StripResult."""
+    if not (0 < width <= 0x7ffffff8 and 0 < height <= 0x7fffffff and 0 < rows_per_strip <= 0x7fffffff):
+        raise ValueError("Invalid LZW strip dimensions")
+    out_ptr = ctypes.POINTER(ctypes.c_uint8)()
+    out_len = ctypes.c_size_t()
+    offs = ctypes.POINTER(ctypes.c_uint32)()
+    cnts = ctypes.POINTER(ctypes.c_uint32)()
+    n = ctypes.c_int()
+    need = ((width + 7) // 8) * height
+    rc = _lib.tc_lzw_compress_strips_parallel_ex(
+        _packed_arg(packed_bits, need), width, height, rows_per_strip,
+        ctypes.byref(out_ptr), ctypes.byref(out_len), ctypes.byref(offs), ctypes.byref(cnts),
+        ctypes.byref(n), threads)
+    if rc != 0:
+        raise RuntimeError("lzw_compress_strips failed")
     return G4StripResult(out_ptr, out_len.value, offs, cnts, n.value)
 
 
@@ -1111,3 +1142,65 @@ def decode_strip_batch_all_into(src):
     """Convenience: full packed decode via a CompressedTiffSource.
     Returns (packed_bytes, width, height)."""
     return src.decode_all(), src.width, src.height
+
+def _reader_blocks(ct):
+    """Pointer is valid only until the next iteration or close."""
+    data = ct.filedata
+    w, h, rows = ct.width, ct.height, min(ct.height, ct.rows_per_strip)
+    if (ct.fill_order != 1 or ct.compression not in (4, 5, 8, 32946) or
+            not isinstance(data, bytes) or not 0 < w <= 0x7ffffff8 or not 0 < rows <= 0x7fffffff):
+        raise ValueError("Expected packed immutable strips with FillOrder=1")
+    if len(ct.strip_offsets) != (h + rows - 1) // rows or len(ct.strip_byte_counts) != len(ct.strip_offsets):
+        raise ValueError("Invalid strip table")
+    reader = _lib.tc_strip_reader_create(ct.compression, data, len(data), w, rows)
+    if not reader:
+        raise RuntimeError("Cannot create strip reader")
+    pixels = ctypes.c_void_p()
+    try:
+        for i, (off, count) in enumerate(zip(ct.strip_offsets, ct.strip_byte_counts)):
+            if not (0 <= off <= 0xffffffff and 0 < count <= 0xffffffff and off + count <= len(data)):
+                raise ValueError(f"Bad offset or length at strip {i}")
+            n = min(rows, h - i * rows)
+            hit = _lib.tc_strip_reader_read(reader, off, count, n, ctypes.byref(pixels))
+            if hit < 0:
+                raise ValueError(f"Cannot decode strip {i}")
+            yield pixels, n, bool(hit)
+    finally:
+        _lib.tc_strip_reader_destroy(reader)
+
+
+def _encode_pixels(pixels, w, n, codec, level):
+    src = ctypes.cast(pixels, ctypes.c_char_p)
+    ptr, size = ctypes.POINTER(ctypes.c_uint8)(), ctypes.c_size_t()
+    dst = ctypes.byref(ptr), ctypes.byref(size)
+    length = ((w + 7) // 8) * n
+    if codec == "g4":
+        rc = _lib.tc_g4_compress(src, w, n, *dst)
+    elif codec == "lzw":
+        rc = _lib.tc_lzw_compress(src, length, *dst)
+    else:
+        rc = _lib.tc_deflate_compress(src, length, level, *dst)
+    if rc:
+        raise RuntimeError("Cannot compress strip")
+    try:
+        return ctypes.string_at(ptr, size.value)
+    finally:
+        _lib.tc_free(ptr)
+
+
+def iter_transcoded_strips(ct, compression, level=9):
+    """Yield immutable compressed bytes, keeping strip boundaries and raw polarity.
+
+    Input is a CompressedTIFF with FillOrder=1 and no predictor. The caller
+    carries over PhotometricInterpretation. No pixel transformations are applied.
+    Repeated input returns the same immutable output object.
+    """
+    codec = compression.lower()
+    if codec not in ("lzw", "g4", "deflate") or not 0 <= level <= 10:
+        raise ValueError("Invalid output codec or compression level")
+    previous = None
+    width = ct.width
+    for pixels, n, same in _reader_blocks(ct):
+        if not same:
+            previous = _encode_pixels(pixels, width, n, codec, level)
+        yield previous

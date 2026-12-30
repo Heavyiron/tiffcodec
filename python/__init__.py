@@ -29,6 +29,8 @@ from .tiffcodec import (
     g4_suggest_rows_per_strip,
     invert,
     lzw_compress,
+    lzw_compress_strips,
+    iter_transcoded_strips,
     lzw_decompress,
     lzw_decompress_ex,
     lzw_decompress_one_strip,
@@ -42,6 +44,7 @@ from .tiffcodec import (
     warmup_omp,
 )
 from .tiff_container import (
+    transcode_tiff,
     write_g4_tiff,
     write_tiff,
 )
@@ -58,3 +61,5 @@ from .tiff_reader import (
 from .streaming_canvas import (
     render_sheet_streaming,
 )
+
+from .strip_pipeline import iter_packed_strips, ink_pixels, scale_rows, map_neighbors, encode_blocks

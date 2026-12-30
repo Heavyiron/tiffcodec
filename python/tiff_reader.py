@@ -533,6 +533,9 @@ def read_compressed_tiff(path):
         if compression not in (1, 4, 5, 8, 32946):
             raise ValueError(f"unsupported Compression={compression}")
 
+        if tag(TAG_PREDICTOR, 1) != 1:
+            raise ValueError("CompressedTIFF requires Predictor=1")
+
         if TAG_STRIP_OFFSETS in tags:
             strip_offsets, strip_byte_counts, rows_per_strip = _read_strip_tables(data, tags, height)
         elif TAG_TILE_OFFSETS in tags:

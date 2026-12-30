@@ -1,4 +1,5 @@
 #include "deflate.h"
+#include "strip_repeat.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
@@ -2854,16 +2855,24 @@ int deflate_decompress_strips(const uint8_t *filedata, size_t file_size,
         #pragma omp parallel num_threads(nt)
         {
             int local = -1;
+            TCStripRepeat repeat = {0};
             #pragma omp for schedule(dynamic)
             for (int i = 0; i < actual; i++) {
                 uint8_t *dst = out + (size_t)meta[i].y0 * row_bytes;
                 size_t cap = row_bytes * (size_t)meta[i].h;
                 int64_t got;
                 if (!meta[i].valid) { memset(dst, 0, cap); got = 0; }
-                else got = decode_strip_safe(filedata + strip_offsets[i],
-                                              strip_byte_counts[i], dst, cap);
+                else {
+                    const uint8_t *sd = filedata + strip_offsets[i];
+                    size_t sl = strip_byte_counts[i];
+                    if (tc_strip_repeat(&repeat, sd, sl, dst, cap)) continue;
+                    got = decode_strip_safe(sd, sl, dst, cap);
+                    if (got > 0 && (size_t)got == cap)
+                        tc_strip_remember(&repeat, sd, sl, dst, cap, total_out);
+                }
                 if (got <= 0 && (local < 0 || i < local)) local = i;
             }
+            tc_strip_finish(&repeat);
             if (local != -1) {
                 #pragma omp critical
                 { if (fail_idx < 0 || local < fail_idx) fail_idx = local; }
@@ -2872,15 +2881,23 @@ int deflate_decompress_strips(const uint8_t *filedata, size_t file_size,
     } else
 #endif
     {
+        TCStripRepeat repeat = {0};
         for (int i = 0; i < actual; i++) {
             uint8_t *dst = out + (size_t)meta[i].y0 * row_bytes;
             size_t cap = row_bytes * (size_t)meta[i].h;
             int64_t got;
             if (!meta[i].valid) { memset(dst, 0, cap); got = 0; }
-            else got = decode_strip_safe(filedata + strip_offsets[i],
-                                          strip_byte_counts[i], dst, cap);
+            else {
+                const uint8_t *sd = filedata + strip_offsets[i];
+                size_t sl = strip_byte_counts[i];
+                if (tc_strip_repeat(&repeat, sd, sl, dst, cap)) continue;
+                got = decode_strip_safe(sd, sl, dst, cap);
+                if (got > 0 && (size_t)got == cap)
+                    tc_strip_remember(&repeat, sd, sl, dst, cap, total_out);
+            }
             if (got <= 0 && fail_idx < 0) fail_idx = i;
         }
+        tc_strip_finish(&repeat);
     }
 
     if (meta != stack_meta) free(meta);

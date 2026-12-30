@@ -70,6 +70,58 @@ TC_API int tc_decompress_one_strip_checked(int compression, const uint8_t *filed
     }
 }
 
+struct TCStripReader {
+    const uint8_t *file;
+    size_t size, capacity;
+    uint8_t *out;
+    int compression, width, max_rows, last_rows;
+    uint32_t last_offset, last_count;
+};
+
+TC_API TCStripReader *tc_strip_reader_create(int compression, const uint8_t *filedata,
+                                             size_t file_size, int width, int max_rows) {
+    if (!filedata || !file_size || file_size > PTRDIFF_MAX ||
+        !(compression == 5 || compression == 4 || compression == 8 || compression == 32946) ||
+        !packed_fits(width, max_rows, PTRDIFF_MAX) ||
+        !packed_fits(width, max_rows, UINT32_MAX)) return NULL;
+    TCStripReader *r = (TCStripReader *)calloc(1, sizeof *r);
+    if (!r) return NULL;
+    r->capacity = (((size_t)width + 7) / 8) * (size_t)max_rows;
+    r->out = (uint8_t *)malloc(r->capacity);
+    if (!r->out) { free(r); return NULL; }
+    r->file = filedata;
+    r->size = file_size;
+    r->width = width;
+    r->max_rows = max_rows;
+    r->compression = compression;
+    return r;
+}
+
+TC_API int tc_strip_reader_read(TCStripReader *r, uint32_t offset, uint32_t count,
+                                int rows, const uint8_t **pixels) {
+    if (!pixels) return -1;
+    *pixels = NULL;
+    if (!r) return -1;
+    const int previous = r->last_rows;
+    r->last_rows = 0;
+    if (rows <= 0 || rows > r->max_rows || !count ||
+        offset > r->size || count > r->size - offset) return -1;
+    const int same = rows == previous && count == r->last_count &&
+        (offset == r->last_offset ||
+         !memcmp(r->file + offset, r->file + r->last_offset, count));
+    if (!same && tc_decompress_one_strip_checked(r->compression, r->file, r->size,
+            offset, count, r->width, rows, r->out, r->capacity, NULL, 0)) return -1;
+    r->last_offset = offset;
+    r->last_count = count;
+    r->last_rows = rows;
+    *pixels = r->out;
+    return same;
+}
+
+TC_API void tc_strip_reader_destroy(TCStripReader *r) {
+    if (r) { free(r->out); free(r); }
+}
+
 TC_API int tc_decompress_strip_preview_checked(int compression, const uint8_t *data, size_t len,
     int width, int rows, uint8_t *out, size_t out_cap, int *decoded_rows) {
     if (!data || !len || len > PTRDIFF_MAX || !out || !decoded_rows ||
@@ -522,4 +574,12 @@ TC_API int tc_deflate_decompress_one_strip(const uint8_t *filedata, size_t file_
                                             int width, int rows, uint8_t *out) {
     return deflate_decompress_one_strip(filedata, file_size, strip_offset,
                                          strip_byte_count, width, rows, out);
+}
+
+TC_API int tc_lzw_compress_strips_parallel_ex(const uint8_t *pixels, int width, int height,
+                                    int rows_per_strip, uint8_t **out, size_t *out_len,
+                                    uint32_t **offsets, uint32_t **counts,
+                                    int *n_strips, int nthreads) {
+    return lzw_compress_strips_parallel_ex(pixels, width, height, rows_per_strip,
+                                            out, out_len, offsets, counts, n_strips, nthreads);
 }

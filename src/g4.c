@@ -1,4 +1,5 @@
 #include "g4.h"
+#include "strip_repeat.h"
 #include "bitio.h"
 #include "mh_tables.h"
 
@@ -1060,29 +1061,10 @@ static inline void g4_paint(uint8_t *row, int c, int end, int rb) {
     }
 }
 
-/*
- * Decode one row straight into pixels.
- *
- * Mirrors the encoder's sentinel scheme: the caller keeps three trailing
- * sentinels == width in ref[], so b1/b2 need no bounds checks and the
- * b1 colour-match is the same branchless parity select encode_row uses
- * (colour == parity of the number of emitted changing elements; PASS
- * changes neither). b2 is loaded only in the PASS branch, which is the
- * only mode that uses it.
- *
- * Painting is fused with mode decoding: each black run is written as soon
- * as its closing boundary is known, so the separate changes_to_bits pass
- * (one extra read of cur[] per row plus its own loop) is gone; the caller
- * memsets the row to white before the call. V0 is singled out before the
- * mode table because its code is the single "1" bit and it is by far the
- * most common code on scanned pages.
- *
- * Pixel-identical to the previous decode_row + changes_to_bits pair,
- * including on corrupt streams: the same entries are appended in the same
- * order, and a run is painted only when its end is greater than its start
- * (the old end > pos guard). Note that after a PASS the open run keeps
- * running from the last emitted boundary (run_start), not from b2.
- */
+/* The reference has three width sentinels. Colour is the parity of the
+ * emitted transitions. PASS moves the cursor without closing the open run.
+ * Keep the scalar path for row ends, truncated codes and closely spaced
+ * transitions where the second vertical would use another reference. */
 static int decode_row(BitReader *restrict br, const uint32_t *restrict ref,
                       uint32_t *restrict cur_out, int width, int rb,
                       uint8_t *restrict row) {
@@ -1099,31 +1081,35 @@ static int decode_row(BitReader *restrict br, const uint32_t *restrict ref,
         int bi = ref_idx + ((ref_idx ^ color) & 1);
         int b1 = (int)ref[bi];
 
-        if (br_peekbits(br, 1)) {            /* V0: the single "1" bit */
-            br_consume(br, 1);
-
-            /* cur[] has width + 4 entries and g4_decompress_internal writes three sentinels at
-             * cur[ncur..ncur+2], so ncur must stay <= width + 1. The previous limit (width + 2) let a
-             * corrupt stream write one entry past the end of the allocation. */
-            if (BW_UNLIKELY(ncur + 1 > width + 1))
-                return -1;
-
-            cur_out[ncur++] = (uint32_t)b1;
-
-            if (color == BLACK && b1 > run_start)
-                g4_paint(row, run_start, b1, rb);
-
-            run_start = b1;
-            a0 = b1;
-            color ^= 1;
-            continue;
+        /* Two vertical codes return to the original colour. The second
+         * reference is bi+1 only if the first boundary skips the preceding
+         * opposite-colour transition and stops strictly before the next. */
+        unsigned pair = mh_vertical_pair[br_peekbits(br, MH_PAIR_BITS)];
+        if (pair && BW_LIKELY(((int)(pair & 15) <= br->nbits) & (ncur < width) & (b1 < width))) {
+            int p = b1 + ((int)((pair >> 4) & 7) - 3);
+            int next = (int)ref[bi+1];
+            if (BW_LIKELY(((unsigned)p < (unsigned)next) & ((bi == ref_idx) | ((int)ref[ref_idx] <= p)))) {
+                int q = next + ((int)(pair >> 8) - 3);
+                if (q < 0) q = 0;
+                if (q > width) q = width;
+                br->acc <<= pair & 15;
+                br->nbits -= pair & 15;
+                cur_out[ncur++] = (uint32_t)p;
+                cur_out[ncur++] = (uint32_t)q;
+                int left = color ? run_start : p, right = color ? p : q;
+                if (right > left) g4_paint(row, left, right, rb);
+                /* Advance exactly as the two scalar searches would. */
+                ref_idx = bi + ((p >= b1) | (q >= b1)) * (1 + (q >= next));
+                a0 = run_start = q;
+                continue;
+            }
         }
-
         MHModeDecodeEntry entry = mh_mode_decode_tbl[br_peekbits(br, MODE_DECODE_BITS)];
         if (BW_UNLIKELY(entry.kind == MODE_INVALID || entry.bits > br->nbits))
             return -1;
 
-        br_consume(br, entry.bits);
+        br->acc <<= entry.bits;
+        br->nbits -= entry.bits;
         G4Mode m = (G4Mode)entry.kind;
 
         if (m == MODE_PASS) {
@@ -1138,11 +1124,8 @@ static int decode_row(BitReader *restrict br, const uint32_t *restrict ref,
             if (run1 < 0 || run2 < 0)
                 return -1;
 
-            int a1 = start + run1;
-            int a2 = a1 + run2;
-
-            if (a1 > width) a1 = width;
-            if (a2 > width) a2 = width;
+            int a1 = run1 > width - start ? width : start + run1;
+            int a2 = run2 > width - a1 ? width : a1 + run2;
 
             if (BW_UNLIKELY(ncur + 2 > width + 1))
                 return -1;
@@ -1161,6 +1144,7 @@ static int decode_row(BitReader *restrict br, const uint32_t *restrict ref,
             run_start = a2;
             a0 = a2;
         } else {
+            ref_idx = (entry.delta >= 0 && (int)ref[ref_idx] <= b1) ? bi + 1 : ref_idx;
             int a1 = b1 + entry.delta;
             if (a1 < 0) a1 = 0;
             if (a1 > width) a1 = width;
@@ -1415,6 +1399,7 @@ int g4_decompress_strips(const uint8_t *filedata, size_t file_size,
 
             int local_fail = -1;
 
+            TCStripRepeat repeat = {0};
             #pragma omp for schedule(dynamic)
             for (int i = 0; i < actual; i++) {
                 uint8_t *dst = out + (size_t)strip_y0[i] * row_bytes;
@@ -1429,13 +1414,17 @@ int g4_decompress_strips(const uint8_t *filedata, size_t file_size,
                     const uint8_t *sd = filedata + strip_offsets[i];
                     size_t sl = strip_byte_counts[i];
 
+                    if (tc_strip_repeat(&repeat, sd, sl, dst, cap)) continue;
                     rows_done = g4_decode_strip_safe(sd, sl, width, strip_h[i], dst, scratch, scratch + trans_n);
+                    if (rows_done == strip_h[i])
+                        tc_strip_remember(&repeat, sd, sl, dst, cap, total_out);
                 }
 
                 if (rows_done < strip_h[i] && (local_fail < 0 || i < local_fail))
                     local_fail = i;
             }
 
+            tc_strip_finish(&repeat);
             g4_trans_release(scratch, trans_n);
 
             if (local_fail != -1) {
@@ -1455,6 +1444,7 @@ int g4_decompress_strips(const uint8_t *filedata, size_t file_size,
             return -1;
         }
 
+        TCStripRepeat repeat = {0};
         int seq_fail_idx = -1;
 
         for (int i = 0; i < actual; i++) {
@@ -1470,13 +1460,17 @@ int g4_decompress_strips(const uint8_t *filedata, size_t file_size,
                 const uint8_t *sd = filedata + strip_offsets[i];
                 size_t sl = strip_byte_counts[i];
 
+                if (tc_strip_repeat(&repeat, sd, sl, dst, cap)) continue;
                 rows_done = g4_decode_strip_safe(sd, sl, width, strip_h[i], dst, scratch, scratch + trans_n);
+                if (rows_done == strip_h[i])
+                    tc_strip_remember(&repeat, sd, sl, dst, cap, total_out);
             }
 
             if (rows_done < strip_h[i] && seq_fail_idx < 0)
                 seq_fail_idx = i;
         }
 
+        tc_strip_finish(&repeat);
         g4_trans_release(scratch, trans_n);
 
         if (seq_fail_idx >= 0 && fail_idx < 0)
