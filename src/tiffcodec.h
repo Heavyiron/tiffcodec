@@ -227,6 +227,16 @@ TC_API TCStripReader *tc_strip_reader_create(int compression, const uint8_t *fil
 /* Returns 0 on decode, 1 on exact reuse, -1 on error (*pixels is NULL). */
 TC_API int tc_strip_reader_read(TCStripReader *r, uint32_t offset, uint32_t count,
                                 int rows, const uint8_t **pixels);
+/* Optional streaming re-cut. After each successful read, call take until 2
+ * (need next input) with a constant positive target and final=1 only on
+ * the last input. 0 = new output, 1 = previous full output, -1 = error.
+ * Output expires at next take or destroy. Stop on any read/take error. */
+TC_API int tc_strip_reader_take(TCStripReader *r, int target, int final,
+                                 const uint8_t **pixels, int *rows);
+/* 1 if the packed strip is invariant under a cyclic shift by this many
+ * rows, 0 otherwise, -1 for invalid dimensions or insufficient data. */
+TC_API int tc_rows_repeat_at_shift(const uint8_t *data, size_t size, int width,
+                                    int rows, int shift);
 TC_API void tc_strip_reader_destroy(TCStripReader *r);
 
 TC_API int tc_decompress_one_strip_checked(int compression, const uint8_t *filedata, size_t file_size,

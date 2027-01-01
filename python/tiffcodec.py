@@ -1143,7 +1143,14 @@ def decode_strip_batch_all_into(src):
     Returns (packed_bytes, width, height)."""
     return src.decode_all(), src.width, src.height
 
-def _reader_blocks(ct):
+def _output_rows(ct, rows_per_strip):
+    rows = ct.rows_per_strip if rows_per_strip is None else rows_per_strip
+    if type(rows) is not int or rows <= 0 or not 0 < ct.height <= 0x7fffffff:
+        raise ValueError("Invalid strip or image height")
+    return min(rows, ct.height)
+
+
+def _reader_blocks(ct, rows_per_strip=None):
     """Pointer is valid only until the next iteration or close."""
     data = ct.filedata
     w, h, rows = ct.width, ct.height, min(ct.height, ct.rows_per_strip)
@@ -1152,6 +1159,13 @@ def _reader_blocks(ct):
         raise ValueError("Expected packed immutable strips with FillOrder=1")
     if len(ct.strip_offsets) != (h + rows - 1) // rows or len(ct.strip_byte_counts) != len(ct.strip_offsets):
         raise ValueError("Invalid strip table")
+    target = _output_rows(ct, rows_per_strip)
+    if target != rows:
+        take = _lib.tc_strip_reader_take
+        take.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                         ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_int)]
+        take.restype = ctypes.c_int
+        produced = ctypes.c_int()
     reader = _lib.tc_strip_reader_create(ct.compression, data, len(data), w, rows)
     if not reader:
         raise RuntimeError("Cannot create strip reader")
@@ -1164,7 +1178,17 @@ def _reader_blocks(ct):
             hit = _lib.tc_strip_reader_read(reader, off, count, n, ctypes.byref(pixels))
             if hit < 0:
                 raise ValueError(f"Cannot decode strip {i}")
-            yield pixels, n, bool(hit)
+            if target == rows:
+                yield pixels, n, bool(hit)
+                continue
+            final = i + 1 == len(ct.strip_offsets)
+            while True:
+                result = take(reader, target, final, ctypes.byref(pixels), ctypes.byref(produced))
+                if result == 2:
+                    break
+                if result < 0:
+                    raise ValueError(f"Cannot re-cut strip {i}")
+                yield pixels, produced.value, bool(result)
     finally:
         _lib.tc_strip_reader_destroy(reader)
 
@@ -1188,8 +1212,9 @@ def _encode_pixels(pixels, w, n, codec, level):
         _lib.tc_free(ptr)
 
 
-def iter_transcoded_strips(ct, compression, level=9):
-    """Yield immutable compressed bytes, keeping strip boundaries and raw polarity.
+def iter_transcoded_strips(ct, compression, level=9, *, rows_per_strip=None):
+    """Yield compressed strips in raw polarity. By default keep the source layout.
+    Set rows_per_strip to split or join strips using one extra output buffer.
 
     Input is a CompressedTIFF with FillOrder=1 and no predictor. The caller
     carries over PhotometricInterpretation. No pixel transformations are applied.
@@ -1200,7 +1225,7 @@ def iter_transcoded_strips(ct, compression, level=9):
         raise ValueError("Invalid output codec or compression level")
     previous = None
     width = ct.width
-    for pixels, n, same in _reader_blocks(ct):
+    for pixels, n, same in _reader_blocks(ct, rows_per_strip):
         if not same:
             previous = _encode_pixels(pixels, width, n, codec, level)
         yield previous

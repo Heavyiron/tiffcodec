@@ -220,16 +220,17 @@ def write_tiff(path, packed_bits, width, height, compression="g4",
 def write_g4_tiff(path, packed_bits, width, height, **kw):
     return write_tiff(path, packed_bits, width, height, compression="g4", **kw)
 
-def transcode_tiff(ct, output, compression, *, dpi, level=9):
+def transcode_tiff(ct, output, compression, *, dpi, level=9, rows_per_strip=None):
     """Write one classic TIFF to a new seekable binary stream. Metadata is
     limited to dimensions, polarity, strip layout, compression and supplied DPI.
     """
     if output.tell() != 0 or ct.photometric not in (0, 1):
         raise ValueError("Expected new stream and bilevel photometric")
     codec = compression.lower()
+    target = tiffcodec._output_rows(ct, rows_per_strip)
     offsets, counts = [], []
     output.write(b"II\x2a\x00\x00\x00\x00\x00")
-    for payload in tiffcodec.iter_transcoded_strips(ct, codec, level):
+    for payload in tiffcodec.iter_transcoded_strips(ct, codec, level, rows_per_strip=target):
         offsets.append(output.tell())
         counts.append(len(payload))
         if offsets[-1] + counts[-1] + 8 * len(offsets) + 256 >= 2**32:
@@ -238,5 +239,5 @@ def transcode_tiff(ct, output, compression, *, dpi, level=9):
         if len(payload) & 1:
             output.write(b"\x00")
     _write_ifd(output, 4, ct.width, ct.height, codec, offsets, counts,
-               min(ct.rows_per_strip, ct.height), dpi, ct.photometric)
+               target, dpi, ct.photometric)
     output.seek(0, os.SEEK_END)

@@ -48,7 +48,9 @@ with open("output.tif", "xb") as out:
     tc.transcode_tiff(src, out, "deflate", dpi=1200)
 ~~~
 
-Each operation above makes one pass. Compressed input stays in memory. The full decoded image is never allocated. Use FillOrder 1 and Predictor 1. The writer produces a single classic TIFF with the original dimensions, polarity and strip boundaries. Supply the desired DPI explicitly. Other metadata is omitted.
+Each operation above makes one pass. Compressed input stays in memory. The full decoded image is never allocated. Use FillOrder 1 and Predictor 1. The writer produces a single classic TIFF with the original dimensions and polarity. By default it keeps the source strip boundaries. Supply the desired DPI explicitly. Other metadata is omitted.
+
+**Source checkout only.** Build the native library and Python bindings from the same revision. The published 1.0.3 wheel and DLLs do not include strip resizing. Pass a positive integer such as `rows_per_strip=256` to `iter_packed_strips`, `iter_transcoded_strips` or `transcode_tiff` to split or join input strips with one extra output buffer. The last strip may be shorter. Reuse refers to the previous **output** strip.
 
 `iter_packed_strips` yields immutable blocks with a `same` flag. Keep them in order. `scale_rows` supports vertical nearest-neighbor scaling with a continuous phase. `map_neighbors` accepts a position-independent filter with a radius up to one regular strip. `encode_blocks` yields compressed payloads. The native API adds `tc_strip_reader_create`, `tc_strip_reader_read` and `tc_strip_reader_destroy`.
 

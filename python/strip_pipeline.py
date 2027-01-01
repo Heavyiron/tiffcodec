@@ -10,11 +10,11 @@ class Strip(NamedTuple):
     same: bool
 
 
-def iter_packed_strips(ct):
+def iter_packed_strips(ct, *, rows_per_strip=None):
     """Own a snapshot on a miss, so retained neighbor rows remain valid."""
     previous = None
     stride = (ct.width + 7) // 8
-    for ptr, n, same in _reader_blocks(ct):
+    for ptr, n, same in _reader_blocks(ct, rows_per_strip):
         if not same:
             previous = ctypes.string_at(ptr, n * stride)
         yield Strip(previous, n, same)

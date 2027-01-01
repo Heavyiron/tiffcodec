@@ -76,6 +76,8 @@ struct TCStripReader {
     uint8_t *out;
     int compression, width, max_rows, last_rows;
     uint32_t last_offset, last_count;
+    uint8_t *band;
+    int target, used, filled, have_full, equal, run_rows, period;
 };
 
 TC_API TCStripReader *tc_strip_reader_create(int compression, const uint8_t *filedata,
@@ -104,6 +106,11 @@ TC_API int tc_strip_reader_read(TCStripReader *r, uint32_t offset, uint32_t coun
     if (!r) return -1;
     const int previous = r->last_rows;
     r->last_rows = 0;
+    if (r->target && r->used < previous) {
+        r->run_rows = r->period = 0;
+        r->filled = r->have_full = 0;
+    }
+    r->used = 0;
     if (rows <= 0 || rows > r->max_rows || !count ||
         offset > r->size || count > r->size - offset) return -1;
     const int same = rows == previous && count == r->last_count &&
@@ -111,6 +118,7 @@ TC_API int tc_strip_reader_read(TCStripReader *r, uint32_t offset, uint32_t coun
          !memcmp(r->file + offset, r->file + r->last_offset, count));
     if (!same && tc_decompress_one_strip_checked(r->compression, r->file, r->size,
             offset, count, r->width, rows, r->out, r->capacity, NULL, 0)) return -1;
+    if (!same) r->run_rows = r->period = 0;
     r->last_offset = offset;
     r->last_count = count;
     r->last_rows = rows;
@@ -118,8 +126,70 @@ TC_API int tc_strip_reader_read(TCStripReader *r, uint32_t offset, uint32_t coun
     return same;
 }
 
+/* A cyclic shift preserves a strip iff its rows repeat with period
+ * gcd(rows, shift). One contiguous comparison covers all phases. */
+TC_API int tc_rows_repeat_at_shift(const uint8_t *data, size_t size, int width,
+                                    int rows, int shift) {
+    if (!data || shift < 0 || !packed_fits(width, rows, size) ||
+        !packed_fits(width, rows, PTRDIFF_MAX)) return -1;
+    int period = rows;
+    while (shift) {
+        int rem = period % shift;
+        period = shift;
+        shift = rem;
+    }
+    if (period == rows) return 1;
+    size_t stride = ((size_t)width + 7) / 8;
+    return memcmp(data, data + stride * period, stride * (rows - period)) == 0;
+}
+
+TC_API int tc_strip_reader_take(TCStripReader *r, int target, int final,
+                                 const uint8_t **pixels, int *rows) {
+    if (!pixels || !rows) return -1;
+    *pixels = NULL;
+    *rows = 0;
+    if (!r || !r->last_rows || (r->target && r->target != target)) return -1;
+    const size_t stride = ((size_t)r->width + 7) / 8;
+    if (!r->target) {
+        if (!packed_fits(r->width, target, UINT32_MAX) ||
+            !packed_fits(r->width, target, PTRDIFF_MAX)) return -1;
+        r->band = (uint8_t *)malloc(stride * target);
+        if (!r->band) return -1;
+        r->target = target;
+    }
+    if (r->used < r->last_rows) {
+        int n = r->last_rows - r->used;
+        if (n > target - r->filled) n = target - r->filled;
+        const uint8_t *src = r->out + stride * r->used;
+        uint8_t *dst = r->band + stride * r->filled;
+        if (!r->filled) r->equal = r->have_full;
+        /* The reference segment must be entirely inside the same source run.
+         * A transition or a short tail requires an independent comparison. */
+        int proven = 0;
+        if (r->equal && r->run_rows >= target) {
+            if (!r->period)
+                r->period = tc_rows_repeat_at_shift(r->out, r->capacity, r->width,
+                                                     r->last_rows, target) == 1 ? 1 : -1;
+            proven = r->period > 0;
+        }
+        if (!r->equal || (!proven && memcmp(dst, src, stride * n))) {
+            memcpy(dst, src, stride * n);
+            r->equal = 0;
+        }
+        r->used += n;
+        r->filled += n;
+        r->run_rows += n < target - r->run_rows ? n : target - r->run_rows;
+    }
+    if (!r->filled || (r->filled < target && !final)) return 2;
+    *pixels = r->band;
+    *rows = r->filled;
+    r->have_full = r->filled == target;
+    r->filled = 0;
+    return r->have_full && r->equal;
+}
+
 TC_API void tc_strip_reader_destroy(TCStripReader *r) {
-    if (r) { free(r->out); free(r); }
+    if (r) { free(r->band); free(r->out); free(r); }
 }
 
 TC_API int tc_decompress_strip_preview_checked(int compression, const uint8_t *data, size_t len,
