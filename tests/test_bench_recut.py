@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "benchmarks"))
-from bench_real import chunk_raw, encode_reused, repeat_windows
+from bench_real import chunk_raw, encode_reused, repeat_windows, repeated_rows, select_layout
 
 
 class RecutTest(unittest.TestCase):
@@ -26,6 +26,27 @@ class RecutTest(unittest.TestCase):
         self.assertEqual(calls, len(actual))
         self.assertEqual(calls, 1 + sum(a != b for a, b in zip(expected, expected[1:])))
         return calls, comparisons
+
+    def test_repeated_rows(self):
+        self.assertEqual(repeated_rows([]), 0)
+        self.assertEqual(repeated_rows(chunk_raw(b"ABABCDABABABA", 8, "1", 2)), 6)
+
+    def test_layout_threshold(self):
+        for height, gain, expected in [(100, 4, 10), (100, 5, 1), (101, 5, 10),
+                                       (101, 6, 1), (19, 0, 10), (19, 1, 1)]:
+            with self.subTest(height=height, gain=gain):
+                raw = b"X" * (gain + 1) + bytes(range(height - gain - 1))
+                def recut(rows):
+                    return chunk_raw(raw, 8, "1", rows)
+                self.assertEqual(select_layout(recut, height, 10, 1), (expected, recut(expected)))
+
+    def test_layout_gain_is_relative_to_base(self):
+        raw = bytes(100)
+        def recut(rows):
+            return chunk_raw(raw, 8, "1", rows)
+        # 96 repeated rows vs 95, even though both layouts repeat extensively.
+        self.assertEqual(select_layout(recut, 100, 5, 4), (5, recut(5)))
+        self.assertEqual(select_layout(recut, 100, 5, 5), (5, recut(5)))
 
     def test_sheets(self):
         # Five comparisons span the period. Strip 678 straddles the source

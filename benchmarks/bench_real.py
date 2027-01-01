@@ -36,6 +36,7 @@ import ctypes
 import argparse
 import glob
 import statistics
+from itertools import pairwise
 import subprocess
 import json
 from pathlib import Path
@@ -494,6 +495,26 @@ def layout_candidate(raw, rb, height, base, source):
     scores = {rows: score(rows) for rows in sorted(sizes)}
     best = max(scores, key=scores.get)
     return best if scores[best] > max(0, scores[base]) else base
+
+
+def repeated_rows(strips):
+    """Count rows in byte-identical consecutive strips, excluding a shorter tail."""
+    return sum(rows for (prev, n), (data, rows) in pairwise(strips)
+               if n == rows and data == prev)
+
+
+def select_layout(recut, height, base, candidate):
+    """Require at least five percentage points more repeated rows before timing."""
+    strips = recut(base)
+    if candidate == base:
+        return base, strips
+    baseline = repeated_rows(strips)
+    del strips
+    strips = recut(candidate)
+    if 20 * (repeated_rows(strips) - baseline) >= height:
+        return candidate, strips
+    del strips
+    return base, recut(base)
 
 
 def repeat_windows(known, src, dst):
@@ -1075,25 +1096,10 @@ def bench_file(path, args, ld):
             if base not in alternatives:
                 alternatives[base] = layout_candidate(raw_all, rb, height, base, src_rps)
             candidate = alternatives[base]
-        codec_rps = base
-        codec_strips = recut(base)
+        codec_rps, codec_strips = select_layout(recut, height, base, candidate)
         try:
-            result, hits, median, comp = bench_ours(
+            result, hits, _, comp = bench_ours(
                 codec, codec_strips, width, mode, args.level, args.runs, known, src_rps, args.trace_reuse)
-            if candidate != base:
-                del codec_strips
-                codec_strips = recut(candidate)
-                if any(a[0] == b[0] for a, b in zip(codec_strips, codec_strips[1:])):
-                    alt, alt_hits, alt_median, alt_comp = bench_ours(
-                        codec, codec_strips, width, mode, args.level, args.runs, known, src_rps, args.trace_reuse)
-                    # Keep the original layout on a near-tie. A sampled match
-                    # alone must never switch layouts or inflate the hit rate.
-                    if alt_hits and alt_median < median * 0.97:
-                        result, hits, comp, codec_rps = alt, alt_hits, alt_comp, candidate
-                    del alt_comp
-                if codec_rps == base:
-                    del codec_strips
-                    codec_strips = recut(base)
             if compare_full:
                 full[codec] = bench_full(codec, codec_strips, comp, width, args.runs)
             record_peak("ours", comp, hits)

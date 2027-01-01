@@ -2,8 +2,13 @@
 
 ## Benchmark your own files
 
-After building from source and installing Pillow, run `python benchmarks/bench_real.py image.tif --runs 5` from the repository root on trusted, stripped 1-bit TIFFs. Use `--rps 256` to fix the output strip height or `--details` to see additional comparisons. The default selects a layout per codec. The reuse column reports the percentage of rows skipped during decoding. Pillow materializes the full raster. On repeating images the two paths perform different amounts of work. The benchmark prepares a packed raster in memory even when the timed decoder streams. Use `--stream-only` for the original strip layout without that preparation.
+After building from source and installing Pillow, run `python benchmarks/bench_real.py image.tif --runs 5` from the repository root on trusted, stripped 1-bit TIFFs. Use `--rps 256` to fix the output strip height or `--details` to see additional comparisons.
 
+Automatic selection shortlists at most one alternative per base layout, then compares adjacent strips byte for byte. It switches only if the share of repeated rows increases by at least five percentage points. Only the selected layout is timed. Use `--fixed` to keep the base layout.
+
+The [published i3-13100 results](i3-13100.md) used the earlier timing-based selection rule. The current benchmark can choose different strip heights on the same files.
+
+The reuse column reports the percentage of rows skipped during decoding. Pillow materializes the full raster. On repeating images the two paths perform different amounts of work. The benchmark prepares a packed raster in memory even when the timed decoder streams. Use `--stream-only` for the original strip layout without that preparation.
 
 [Core i3-13100 experiment on 37 files](i3-13100.md) · [Measurements and decoder peak memory](i3-13100.csv)
 
